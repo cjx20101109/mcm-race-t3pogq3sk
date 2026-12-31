@@ -1712,6 +1712,7 @@ final class XQInjectService: ObservableObject {
             await loadConfig()
             let libShas = Set((clientConfig?.library ?? []).compactMap { $0.sha256 })
             var tried = 0
+            var lastAttemptErr = ""
             for url in cands {
                 let name = url.lastPathComponent
                 await MainActor.run { originStatus = "正在校验 \(name)…" }
@@ -1784,12 +1785,13 @@ final class XQInjectService: ObservableObject {
                     await loadConfig()
                     return
                 }
+                lastAttemptErr = lastErr
                 if lastErr != "remod" {
                     appendLog("\(name) 未被收录：\(lastErr)")
                 }
             }
             let topName = cands.first?.lastPathComponent ?? "pak"
-            if lastErr == "remod" {
+            if lastAttemptErr == "remod" {
                 await MainActor.run { originStatus = "本机 \(topName) 是被改过的包（和谐），不能当原版。请恢复干净原版后重新扫描" }
             } else {
                 await MainActor.run { originStatus = "本机 \(topName) 未同步成功（改过、无效或网络问题），点重试" }
