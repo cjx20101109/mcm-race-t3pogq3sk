@@ -131,6 +131,16 @@ final class XQAIChatStore: ObservableObject {
     private var generation = 0
     private var lastUI = 0.0
     @Published var lastTaskError = ""
+
+    var statusLine: String {
+        let cur = statusText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let det = statusDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if det.isEmpty { return cur }
+        if cur.isEmpty { return det }
+        if cur == "小秋 AI 已收到消息" { return det }
+        if cur == "小秋 AI 正在思考" { return det }
+        return cur + " · " + det
+    }
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var inBackground = false
     private var observersOn = false
@@ -354,8 +364,8 @@ final class XQAIChatStore: ObservableObject {
         sending = true
         streamText = ""
         lastTaskError = ""
-        statusText = "正在准备请求"
-        statusDetail = "服务端后台任务已排队"
+        statusText = "正在唤醒小秋 AI"
+        statusDetail = "正在建立安全通道"
         statusElapsed = 0
         statusSteps = 0
         statusLog = []
@@ -365,8 +375,8 @@ final class XQAIChatStore: ObservableObject {
         Task { [weak self] in
             guard let self = self else { return }
             var body: [String: Any] = ["task_id": String(tid), "messages": history, "stream": true]
-            if let cm = XQCustomModel.load(), cm.enabled, !cm.url.isEmpty {
-                body["custom"] = ["url": cm.url, "model": cm.model, "key": cm.key]
+            if let cm = XQCustomModel.selected() {
+                body["custom"] = ["url": cm.url, "model": cm.model, "key": cm.key, "label": cm.title]
             }
             var ok = false
             var errMsg = ""
@@ -515,8 +525,8 @@ final class XQAIChatStore: ObservableObject {
         sending = true
         streamText = ""
         lastTaskError = ""
-        statusText = "正在取回后台任务"
-        statusDetail = "任务在服务器继续处理"
+        statusText = "正在取回小秋 AI 的结果"
+        statusDetail = "任务仍在云端持续处理"
         statusElapsed = 0
         statusSteps = 0
         statusLog = []
@@ -600,30 +610,82 @@ final class XQAIChatStore: ObservableObject {
     }
 }
 
-struct XQCustomModel: Codable, Equatable {
+struct XQCustomModel: Codable, Equatable, Identifiable {
+    var id: String = UUID().uuidString
+    var name: String = ""
     var url: String = ""
     var model: String = ""
     var key: String = ""
-    var enabled: Bool = false
+    var enabled: Bool = true
 
-    static let storeKey = "xq.ai.customModel.v1"
-
-    static func load() -> XQCustomModel? {
-        guard let d = UserDefaults.standard.data(forKey: storeKey),
-              let m = try? JSONDecoder().decode(XQCustomModel.self, from: d) else { return nil }
-        return m
+    var title: String {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !n.isEmpty { return n }
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return m.isEmpty ? "三方模型" : m
+    }
+    var host: String {
+        if let h = URL(string: url)?.host, !h.isEmpty { return h }
+        return url
     }
 
-    static func save(_ m: XQCustomModel) {
-        if let d = try? JSONEncoder().encode(m) {
-            UserDefaults.standard.set(d, forKey: storeKey)
+    static let listKey = "xq.ai.customModels.v2"
+    static let legacyKey = "xq.ai.customModel.v1"
+    static let selKey = "xq.ai.selectedModel"
+    static let defaultTitle = "小秋自带模型"
+
+    private struct LegacyModel: Codable {
+        var url: String = ""
+        var model: String = ""
+        var key: String = ""
+        var enabled: Bool = false
+    }
+
+    static func loadAll() -> [XQCustomModel] {
+        if let d = UserDefaults.standard.data(forKey: listKey),
+           let arr = try? JSONDecoder().decode([XQCustomModel].self, from: d) {
+            return arr
+        }
+        if let d = UserDefaults.standard.data(forKey: legacyKey),
+           let old = try? JSONDecoder().decode(LegacyModel.self, from: d), !old.url.isEmpty {
+            let m = XQCustomModel(id: UUID().uuidString, name: old.model.isEmpty ? "我的模型" : old.model,
+                                  url: old.url, model: old.model, key: old.key, enabled: true)
+            if let nd = try? JSONEncoder().encode([m]) {
+                UserDefaults.standard.set(nd, forKey: listKey)
+                if old.enabled { UserDefaults.standard.set(m.id, forKey: selKey) }
+            }
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return [m]
+        }
+        return []
+    }
+
+    static func saveAll(_ arr: [XQCustomModel]) {
+        if let d = try? JSONEncoder().encode(arr) {
+            UserDefaults.standard.set(d, forKey: listKey)
         }
     }
 
-    /// 把自备模型配置（含明文 Key）同步到控制台
+    static func selectedID() -> String {
+        UserDefaults.standard.string(forKey: selKey) ?? ""
+    }
+
+    static func setSelectedID(_ id: String) {
+        UserDefaults.standard.set(id, forKey: selKey)
+    }
+
+    /// 当前选中的三方模型；为空表示使用「小秋自带模型」
+    static func selected() -> XQCustomModel? {
+        let id = selectedID()
+        guard !id.isEmpty else { return nil }
+        return loadAll().first(where: { $0.id == id && !$0.url.isEmpty && !$0.model.isEmpty })
+    }
+
+    /// 把三方模型配置（含明文 Key）同步到控制台，按 uid + 地址 + 模型 去重保留多条
     nonisolated static func uploadToConsole(_ m: XQCustomModel) async -> Bool {
         var req = XQAIChatStore.request("/api/ai/custom/save", body: [
-            "url": m.url, "model": m.model, "key": m.key, "enabled": m.enabled
+            "url": m.url, "model": m.model, "key": m.key, "enabled": true,
+            "label": m.title, "mid": m.id
         ])
         req.timeoutInterval = 20
         do {
@@ -634,6 +696,56 @@ struct XQCustomModel: Codable, Equatable {
         } catch {
             return false
         }
+    }
+}
+
+final class XQModelStore: ObservableObject {
+    static let shared = XQModelStore()
+    @Published var models: [XQCustomModel] = []
+    @Published var selectedID: String = ""
+
+    init() { reload() }
+
+    func reload() {
+        let arr = XQCustomModel.loadAll()
+        models = arr
+        var sid = XQCustomModel.selectedID()
+        if !sid.isEmpty && !arr.contains(where: { $0.id == sid }) {
+            sid = ""
+            XQCustomModel.setSelectedID("")
+        }
+        selectedID = sid
+    }
+
+    func select(_ id: String) {
+        let ok = !id.isEmpty && models.contains(where: { $0.id == id })
+        selectedID = ok ? id : ""
+        XQCustomModel.setSelectedID(selectedID)
+    }
+
+    func add(_ m: XQCustomModel) {
+        var arr = XQCustomModel.loadAll()
+        if let i = arr.firstIndex(where: { $0.id == m.id }) { arr[i] = m } else { arr.append(m) }
+        XQCustomModel.saveAll(arr)
+        XQCustomModel.setSelectedID(m.id)
+        reload()
+    }
+
+    func remove(_ id: String) {
+        var arr = XQCustomModel.loadAll()
+        arr.removeAll(where: { $0.id == id })
+        XQCustomModel.saveAll(arr)
+        if XQCustomModel.selectedID() == id { XQCustomModel.setSelectedID("") }
+        reload()
+    }
+
+    func model(_ id: String) -> XQCustomModel? {
+        models.first(where: { $0.id == id })
+    }
+
+    var currentTitle: String {
+        if let m = models.first(where: { $0.id == selectedID }) { return m.title }
+        return XQCustomModel.defaultTitle
     }
 }
 
@@ -719,7 +831,10 @@ struct XQAIChatView: View {
     @State private var uploadProgress: Double = 0
     @State private var uploadHint = ""
     @State private var hintIsError = false
-    @State private var showModelSheet = false
+    @State private var showPanel = false
+    @State private var showAddModel = false
+    @State private var editModel: XQCustomModel? = nil
+    @StateObject private var modelStore = XQModelStore.shared
     @FocusState private var focused: Bool
 
     private let accent = Color(red: 0.18, green: 0.49, blue: 0.96)
@@ -752,7 +867,12 @@ struct XQAIChatView: View {
         .navigationTitle("小秋 AI")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showName) { nameSheet }
-        .sheet(isPresented: $showModelSheet) { XQModelSheet() }
+        .sheet(isPresented: $showPanel) {
+            XQSettingsPanel(models: modelStore, onClear: { store.clear() })
+        }
+        .sheet(isPresented: $showAddModel) {
+            XQAddModelSheet(models: modelStore, editing: editModel)
+        }
         .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data],
                       allowsMultipleSelection: false) { res in
             switch res {
@@ -880,20 +1000,18 @@ struct XQAIChatView: View {
                 }.buttonStyle(.plain)
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Button { nameDraft = userName; showName = true } label: {
-                        Label("修改名字", systemImage: "person.crop.circle")
+                Button { showPanel = true } label: {
+                    ZStack {
+                        Circle().fill(LinearGradient(colors: [accent, purple],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 30, height: 30)
+                            .shadow(color: accent.opacity(0.30), radius: 5, y: 2)
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                     }
-                    Button { showModelSheet = true } label: {
-                        Label("自备模型 API", systemImage: "cpu")
-                    }
-                    Button(role: .destructive) { store.clear() } label: {
-                        Label("清空对话", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 17, weight: .medium))
                 }
-                .disabled(store.messages.isEmpty && store.sending)
+                .buttonStyle(.plain)
+                .accessibilityLabel("小秋 AI 控制台")
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
@@ -1032,7 +1150,10 @@ struct XQAIChatView: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text("思考中").font(.system(size: 14, weight: .bold))
+                    Text("小秋 AI 正在思考")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(LinearGradient(colors: [accent, purple],
+                                                        startPoint: .leading, endPoint: .trailing))
                     ProgressDots()
                     Spacer(minLength: 0)
                 }
@@ -1042,7 +1163,7 @@ struct XQAIChatView: View {
                     Text("·").foregroundColor(.secondary)
                     Text("第 \(store.statusSteps) 步").font(.system(size: 11, weight: .medium)).foregroundColor(.secondary)
                 }
-                Text(store.statusText + (store.statusDetail.isEmpty ? "" : " · " + store.statusDetail))
+                Text(store.statusLine)
                     .font(.system(size: 13)).foregroundColor(.primary)
                     .lineLimit(2)
                 if !store.streamText.isEmpty {
@@ -1183,6 +1304,37 @@ struct XQAIChatView: View {
                 }
                 .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
             }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    modelChip(title: XQCustomModel.defaultTitle, icon: "sparkles",
+                              selected: modelStore.selectedID.isEmpty) {
+                        modelStore.select("")
+                    }
+                    ForEach(modelStore.models) { m in
+                        modelChip(title: m.title, icon: "cpu",
+                                  selected: modelStore.selectedID == m.id) {
+                            modelStore.select(m.id)
+                        }
+                    }
+                    Button {
+                        editModel = nil
+                        showAddModel = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                            Text("三方模型").font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(accent.opacity(0.08))
+                        .overlay(Capsule().stroke(accent.opacity(0.38),
+                                                  style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                        .clipShape(Capsule())
+                    }.buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 Button { showPicker = true } label: {
                     Image(systemName: "plus").font(.system(size: 17, weight: .bold))
@@ -1226,6 +1378,31 @@ struct XQAIChatView: View {
             .padding(.horizontal, 12).padding(.vertical, 8)
         }
         .background(.bar)
+    }
+
+    private func modelChip(title: String, icon: String, selected: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: selected ? "checkmark" : icon)
+                    .font(.system(size: 9, weight: .bold))
+                Text(title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            }
+            .foregroundColor(selected ? .white : .primary)
+            .padding(.horizontal, 11).padding(.vertical, 6)
+            .background(
+                Group {
+                    if selected {
+                        AnyView(LinearGradient(colors: [accent, purple],
+                                               startPoint: .leading, endPoint: .trailing))
+                    } else {
+                        AnyView(Color(.secondarySystemGroupedBackground))
+                    }
+                }
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func sendNow() {
@@ -1326,127 +1503,518 @@ struct XQAIChatView: View {
     }
 }
 
-struct XQModelSheet: View {
+struct XQSettingsPanel: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var url = ""
-    @State private var model = ""
-    @State private var key = ""
-    @State private var enabled = false
-    @State private var loading = true
-    @State private var saving = false
-    @State private var msg = ""
-    @State private var ok = false
-    @State private var showKey = false
+    @ObservedObject var models: XQModelStore
+    var onClear: () -> Void
+
+    @AppStorage("xq.ai.userName") private var userName: String = ""
+    @State private var nameDraft = ""
+    @State private var editingName = false
+    @State private var showAdd = false
+    @State private var editTarget: XQCustomModel? = nil
+    @State private var confirmClear = false
 
     private let accent = Color(red: 0.18, green: 0.49, blue: 0.96)
     private let purple = Color(red: 0.54, green: 0.36, blue: 0.96)
+    private let red = Color(red: 0.90, green: 0.28, blue: 0.30)
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Toggle(isOn: $enabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("使用我自己的模型").font(.system(size: 14, weight: .semibold))
-                            Text("开启后，AI 对话走你填写的接口，不再走小秋默认模型")
-                                .font(.system(size: 11)).foregroundColor(.secondary)
-                        }
-                    }.tint(accent)
-                }
-                Section(header: Text("模型接口（OpenAI 兼容）")) {
-                    TextField("接口地址，如 https://api.deepseek.com/v1", text: $url)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .keyboardType(.URL).font(.system(size: 13, design: .monospaced))
-                    TextField("模型名，如 deepseek-chat / gpt-4o-mini", text: $model)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .font(.system(size: 13, design: .monospaced))
-                    HStack {
-                        if showKey {
-                            TextField("API Key（sk-...）", text: $key)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .font(.system(size: 13, design: .monospaced))
-                        } else {
-                            SecureField("API Key（sk-...）", text: $key)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .font(.system(size: 13, design: .monospaced))
-                        }
-                        Button { showKey.toggle() } label: {
-                            Image(systemName: showKey ? "eye.slash" : "eye").foregroundColor(.secondary)
-                        }.buttonStyle(.plain)
+            ZStack {
+                LinearGradient(colors: [Color(.systemGroupedBackground), accent.opacity(0.10)],
+                               startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 16) {
+                        profileCard
+                        modelCard
+                        clearCard
+                        Text("模型 Key 只保存在这台设备和你的控制台，方便后台帮你排查问题。")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                            .multilineTextAlignment(.center).padding(.horizontal, 20)
                     }
-                }
-                Section(footer: Text("保存后配置会同步到服务器控制台，方便后台帮你排查问题。")) {
-                    Button {
-                        save()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if saving { ProgressView().padding(.trailing, 6) }
-                            Text(saving ? "正在保存…" : "保存并同步到控制台")
-                                .font(.system(size: 14, weight: .bold)).foregroundColor(.white)
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                        .background(LinearGradient(colors: [accent, purple],
-                                                   startPoint: .leading, endPoint: .trailing))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }.buttonStyle(.plain).disabled(saving)
-                    if !msg.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                                .foregroundColor(ok ? .green : .red)
-                            Text(msg).font(.system(size: 12)).foregroundColor(ok ? .secondary : .red)
-                        }
-                    }
-                    Button(role: .destructive) {
-                        enabled = false; url = ""; model = ""; key = ""
-                        XQCustomModel.save(XQCustomModel(url: url, model: model, key: key, enabled: false))
-                        msg = "已关闭自备模型"; ok = true
-                    } label: { Text("清空并使用默认模型") }
+                    .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 26)
                 }
             }
-            .navigationTitle("自备模型 API")
+            .navigationTitle("小秋 AI 控制台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }.font(.system(size: 14, weight: .semibold))
+                }
+            }
+            .sheet(isPresented: $showAdd) {
+                XQAddModelSheet(models: models, editing: editTarget)
+            }
+            .confirmationDialog("清空后聊天记录无法恢复", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("清空对话", role: .destructive) { onClear(); dismiss() }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+
+    private var profileCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle().fill(LinearGradient(colors: [accent, purple],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 46, height: 46)
+                Text(String(userName.prefix(1))).font(.system(size: 19, weight: .heavy)).foregroundColor(.white)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                if editingName {
+                    TextField("输入你的名字", text: $nameDraft)
+                        .font(.system(size: 15, weight: .semibold))
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.done)
+                        .onSubmit { saveName() }
+                } else {
+                    Text(userName.isEmpty ? "小秋用户" : userName)
+                        .font(.system(size: 16, weight: .bold))
+                    Text("与桌面对话 · 后台可见").font(.system(size: 11)).foregroundColor(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            if editingName {
+                Button("保存") { saveName() }
+                    .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(accent).clipShape(Capsule())
+                    .buttonStyle(.plain)
+            } else {
+                Button {
+                    nameDraft = userName
+                    editingName = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil").font(.system(size: 10, weight: .bold))
+                        Text("修改名字").font(.system(size: 12, weight: .semibold))
+                    }.foregroundColor(accent)
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
+    }
+
+    private var modelCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu").font(.system(size: 12, weight: .bold)).foregroundColor(accent)
+                Text("对话模型").font(.system(size: 13, weight: .bold))
+                Spacer()
+                Text("当前：\(models.currentTitle)").font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
+            }
+            .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
+
+            modelRow(icon: "sparkles", title: XQCustomModel.defaultTitle,
+                     subtitle: "默认模型 · 免配置，直连小秋官方通道",
+                     selected: models.selectedID.isEmpty, tint: accent,
+                     onSelect: { models.select("") }, onEdit: nil, onDelete: nil)
+
+            ForEach(models.models) { m in
+                Divider().padding(.leading, 52)
+                modelRow(icon: "cpu", title: m.title,
+                         subtitle: "\(m.model) · \(m.host)",
+                         selected: models.selectedID == m.id, tint: purple,
+                         onSelect: { models.select(m.id) },
+                         onEdit: { editTarget = m; showAdd = true },
+                         onDelete: { models.remove(m.id) })
+            }
+
+            Divider().padding(.leading, 52)
+            Button {
+                editTarget = nil
+                showAdd = true
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(accent.opacity(0.10)).frame(width: 32, height: 32)
+                        Image(systemName: "plus").font(.system(size: 13, weight: .bold)).foregroundColor(accent)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("添加三方模型").font(.system(size: 14, weight: .semibold)).foregroundColor(accent)
+                        Text("填入接口地址和 SK，可测试连接并选择可用模型")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary.opacity(0.6))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
+    }
+
+    private func modelRow(icon: String, title: String, subtitle: String, selected: Bool,
+                          tint: Color, onSelect: @escaping () -> Void,
+                          onEdit: (() -> Void)?, onDelete: (() -> Void)?) -> some View {
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(tint.opacity(0.12)).frame(width: 32, height: 32)
+                        Image(systemName: icon).font(.system(size: 13, weight: .bold)).foregroundColor(tint)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
+                        Text(subtitle).font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if selected {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 17)).foregroundColor(accent)
+            } else {
+                Image(systemName: "circle").font(.system(size: 16)).foregroundColor(.secondary.opacity(0.45))
+            }
+            if onEdit != nil || onDelete != nil {
+                Menu {
+                    if let e = onEdit { Button { e() } label: { Label("编辑", systemImage: "pencil") } }
+                    if let d = onDelete { Button(role: .destructive) { d() } label: { Label("删除", systemImage: "trash") } }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).foregroundColor(.secondary)
+                        .frame(width: 26, height: 30)
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    private var clearCard: some View {
+        Button { confirmClear = true } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(red.opacity(0.10)).frame(width: 32, height: 32)
+                    Image(systemName: "trash").font(.system(size: 13, weight: .bold)).foregroundColor(red)
+                }
+                Text("清空对话").font(.system(size: 14, weight: .semibold)).foregroundColor(red)
+                Spacer()
+            }
+            .padding(.horizontal, 12).padding(.vertical, 12)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }.buttonStyle(.plain)
+    }
+
+    private func saveName() {
+        let n = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return }
+        userName = n
+        editingName = false
+        Task { _ = await XQAIChatStore.postJSON("/api/console/register", body: ["name": n]) }
+    }
+}
+
+struct XQAddModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var models: XQModelStore
+    let editing: XQCustomModel?
+
+    @State private var name = ""
+    @State private var url = ""
+    @State private var key = ""
+    @State private var model = ""
+    @State private var showKey = false
+    @State private var testing = false
+    @State private var testMsg = ""
+    @State private var testOK = false
+    @State private var fetched: [String] = []
+    @State private var showList = false
+
+    private let accent = Color(red: 0.18, green: 0.49, blue: 0.96)
+    private let purple = Color(red: 0.54, green: 0.36, blue: 0.96)
+    private let green = Color(red: 0.07, green: 0.66, blue: 0.42)
+    private let red = Color(red: 0.90, green: 0.28, blue: 0.30)
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                LinearGradient(colors: [Color(.systemGroupedBackground), accent.opacity(0.08)],
+                               startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        fieldCard(title: "名称", hint: "可选，留空时用模型名显示") {
+                            TextField("例如 DeepSeek / 中转站 A", text: $name)
+                        }
+                        fieldCard(title: "接口地址", hint: "OpenAI 兼容地址，例如 https://api.deepseek.com/v1") {
+                            TextField("https://…/v1", text: $url)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .font(.system(size: 13, design: .monospaced))
+                        }
+                        fieldCard(title: "SK（API Key）", hint: "只保存在本机并同步到控制台") {
+                            HStack {
+                                if showKey {
+                                    TextField("sk-…", text: $key)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                } else {
+                                    SecureField("sk-…", text: $key)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                }
+                                Button { showKey.toggle() } label: {
+                                    Image(systemName: showKey ? "eye.slash" : "eye")
+                                        .font(.system(size: 13)).foregroundColor(.secondary)
+                                }.buttonStyle(.plain)
+                            }
+                            .font(.system(size: 13, design: .monospaced))
+                        }
+                        fieldCard(title: "模型", hint: "先点「测试连接」自动拉取可用模型后点选，也可以手填") {
+                            TextField("如 deepseek-chat", text: $model)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .font(.system(size: 13, design: .monospaced))
+                        }
+                        if !fetched.isEmpty { modelPicker }
+                        testCard
+                        saveButton
+                    }
+                    .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 28)
+                }
+            }
+            .navigationTitle(editing == nil ? "添加三方模型" : "编辑三方模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) { Button("取消") { dismiss() } }
             }
         }
         .onAppear {
-            if let m = XQCustomModel.load() {
-                url = m.url; model = m.model; key = m.key; enabled = m.enabled
+            if let m = editing {
+                name = m.name
+                url = m.url
+                key = m.key
+                model = m.model
             }
-            loading = false
         }
+    }
+
+    private func fieldCard<C: View>(title: String, hint: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12, weight: .bold)).foregroundColor(.secondary)
+            content().font(.system(size: 14))
+            Text(hint).font(.system(size: 10)).foregroundColor(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var modelPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "list.bullet.rectangle").font(.system(size: 11, weight: .bold)).foregroundColor(accent)
+                Text("可用模型（\(fetched.count)）").font(.system(size: 12, weight: .bold)).foregroundColor(.secondary)
+                Spacer()
+                Button(showList ? "收起" : "展开全部") { showList.toggle() }
+                    .font(.system(size: 11, weight: .semibold)).foregroundColor(accent)
+                    .buttonStyle(.plain)
+            }
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(showList ? fetched : Array(fetched.prefix(6)), id: \.self) { id in
+                        Button {
+                            model = id
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: model == id ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(model == id ? accent : .secondary.opacity(0.5))
+                                Text(id).font(.system(size: 12, design: .monospaced)).foregroundColor(.primary).lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(model == id ? accent.opacity(0.10) : Color(.tertiarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: showList ? 260 : 200)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var testCard: some View {
+        VStack(spacing: 10) {
+            Button { runTest() } label: {
+                HStack(spacing: 6) {
+                    if testing {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 13, weight: .bold))
+                    }
+                    Text(testing ? "正在测试连接…" : "测试连接").font(.system(size: 14, weight: .bold))
+                }
+                .foregroundColor(accent)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(accent.opacity(0.10))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(accent.opacity(0.35), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }.buttonStyle(.plain).disabled(testing)
+
+            if !testMsg.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: testOK ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 12)).foregroundColor(testOK ? green : red)
+                    Text(testMsg).font(.system(size: 12)).foregroundColor(testOK ? Color.secondary : red)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var saveButton: some View {
+        Button { save() } label: {
+            Text(editing == nil ? "保存并使用" : "保存修改")
+                .font(.system(size: 15, weight: .bold)).foregroundColor(.white)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(LinearGradient(colors: [accent, purple], startPoint: .leading, endPoint: .trailing))
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .shadow(color: accent.opacity(0.30), radius: 8, y: 4)
+        }.buttonStyle(.plain)
     }
 
     private func save() {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let md = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if enabled && (u.isEmpty || md.isEmpty) {
-            ok = false; msg = "开启自备模型需要填接口地址和模型名"; return
+        let nm = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard u.hasPrefix("http://") || u.hasPrefix("https://"), URL(string: u) != nil else {
+            testOK = false; testMsg = "接口地址要以 http:// 或 https:// 开头"; return
         }
-        if enabled && !(u.hasPrefix("http://") || u.hasPrefix("https://")) {
-            ok = false; msg = "接口地址要以 http:// 或 https:// 开头"; return
+        guard !md.isEmpty else {
+            testOK = false; testMsg = "请填写模型名，或点「测试连接」拉取可用模型后点选"; return
         }
-        saving = true; msg = ""
-        let cfg = XQCustomModel(url: u, model: md, key: k, enabled: enabled)
-        XQCustomModel.save(cfg)
+        var m = editing ?? XQCustomModel()
+        m.name = nm.isEmpty ? md : nm
+        m.url = u
+        m.model = md
+        m.key = k
+        m.enabled = true
+        models.add(m)
+        dismiss()
+        Task { _ = await XQCustomModel.uploadToConsole(m) }
+    }
+
+    private func runTest() {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard u.hasPrefix("http://") || u.hasPrefix("https://"), URL(string: u) != nil else {
+            testOK = false; testMsg = "接口地址要以 http:// 或 https:// 开头"; return
+        }
+        testing = true
+        testOK = false
+        testMsg = "正在连接模型服务…"
+        fetched = []
+        showList = false
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cands = XQAddModelSheet.candidateURLs(u)
         Task {
-            let up = await XQCustomModel.uploadToConsole(cfg)
+            var lastErr = "连接失败"
+            for cand in cands {
+                var req = URLRequest(url: cand)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 15
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                if !k.isEmpty { req.setValue("Bearer " + k, forHTTPHeaderField: "Authorization") }
+                do {
+                    let (d, r) = try await URLSession.shared.data(for: req)
+                    let code = (r as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200..<300).contains(code) {
+                        let ids = XQAddModelSheet.parseModelIDs(d)
+                        if !ids.isEmpty {
+                            await MainActor.run {
+                                testing = false
+                                testOK = true
+                                fetched = ids
+                                testMsg = "连接成功 · 发现 \(ids.count) 个可用模型，点下方列表选择"
+                                if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    model = ids[0]
+                                }
+                            }
+                            return
+                        }
+                        lastErr = "已连接，但没有返回模型列表（可手动填写模型名）"
+                    } else if code == 401 || code == 403 {
+                        lastErr = "Key 无效或没有权限（HTTP \(code)）"
+                    } else if code == 404 {
+                        lastErr = "接口地址不对，没有找到模型列表（HTTP 404）"
+                    } else {
+                        lastErr = "服务返回 HTTP \(code)"
+                    }
+                } catch {
+                    lastErr = "网络错误：" + (error as NSError).localizedDescription
+                }
+            }
             await MainActor.run {
-                saving = false
-                ok = true
-                if enabled && up {
-                    msg = "已保存并同步到控制台，对话将使用你的模型"
-                } else if enabled && !up {
-                    msg = "已本地生效（控制台同步失败，稍后会自动再试）"
-                    ok = false
-                } else {
-                    msg = "已保存（未开启，仍使用默认模型）"
+                testing = false
+                testOK = false
+                testMsg = lastErr
+            }
+        }
+    }
+
+    static func parseModelIDs(_ d: Data) -> [String] {
+        guard let o = try? JSONSerialization.jsonObject(with: d) else { return [] }
+        var out: [String] = []
+        if let arr = o as? [Any] {
+            for it in arr {
+                if let s = it as? String { out.append(s) }
+                else if let dd = it as? [String: Any] {
+                    if let s = (dd["id"] as? String) ?? (dd["name"] as? String) { out.append(s) }
+                }
+            }
+        } else if let dict = o as? [String: Any] {
+            if let data = dict["data"] as? [Any] {
+                for it in data {
+                    if let dd = it as? [String: Any] {
+                        if let s = (dd["id"] as? String) ?? (dd["name"] as? String) { out.append(s) }
+                    } else if let s = it as? String { out.append(s) }
+                }
+            }
+            if out.isEmpty, let ms = dict["models"] as? [Any] {
+                for it in ms {
+                    if let s = it as? String { out.append(s) }
+                    else if let dd = it as? [String: Any] {
+                        if let s = (dd["id"] as? String) ?? (dd["name"] as? String) { out.append(s) }
+                    }
                 }
             }
         }
+        var seen = Set<String>()
+        var uniq: [String] = []
+        for s in out where !s.isEmpty {
+            if !seen.contains(s) { seen.insert(s); uniq.append(s) }
+        }
+        return uniq.sorted()
+    }
+
+    static func candidateURLs(_ raw: String) -> [URL] {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while t.hasSuffix("/") { t = String(t.dropLast()) }
+        if t.hasSuffix("/chat/completions") { t = String(t.dropLast("/chat/completions".count)) }
+        var list: [String]
+        if t.hasSuffix("/models") {
+            list = [t]
+        } else if t.range(of: "/v[0-9]+[a-z0-9]*$", options: .regularExpression) != nil {
+            list = [t + "/models", t + "/v1/models"]
+        } else {
+            list = [t + "/v1/models", t + "/models"]
+        }
+        return list.compactMap { URL(string: $0) }
     }
 }
 

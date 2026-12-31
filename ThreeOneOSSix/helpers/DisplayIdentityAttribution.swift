@@ -65,6 +65,8 @@ private struct WindowLongPressView: UIViewRepresentable {
             window = win
             let r = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
             r.minimumPressDuration = 5
+            // 3.2.53: 单指长时间按住屏幕（聊天里长按气泡选中文字、输入框定位光标、看长回复时手指停在屏幕上）会误触弹「关于小秋」面板 → 改为双指长按 5 秒，普通单指操作不再触发。
+            r.numberOfTouchesRequired = 2
             r.cancelsTouchesInView = false
             r.delaysTouchesBegan = false
             r.delaysTouchesEnded = false

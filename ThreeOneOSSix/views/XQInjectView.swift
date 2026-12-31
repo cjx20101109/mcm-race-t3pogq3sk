@@ -29,6 +29,8 @@ struct XQInjectView: View {
     @State private var showLocalPakSheet = false
     @State private var configPickMsg = ""
     @State private var showInjectProgress = false
+    @State private var injectTask: Task<Void, Never>?
+    @State private var injectSeq = 0
 
     // MARK: - Palette
 
@@ -250,7 +252,16 @@ struct XQInjectView: View {
             }
             .sheet(isPresented: $showLocalPakSheet) { localPakScannerSheet }
             .fullScreenCover(isPresented: $showInjectProgress) {
-                XQInjectProgressView(service: service)
+                XQInjectProgressView(service: service, onClose: {
+                    // 只收起进度页：注入任务继续在后台跑
+                    showInjectProgress = false
+                }, onCancel: {
+                    // 取消注入：中止任务 + 重置状态 + 收起
+                    injectTask?.cancel()
+                    injectSeq += 1
+                    service.cancelInject()
+                    showInjectProgress = false
+                })
             }
         }
     }
@@ -1306,22 +1317,31 @@ struct XQInjectView: View {
 
     private var injectButton: some View {
         let ps = injectablePresets
-        let enabled = !ps.isEmpty && !service.busy
+        let enabled = !ps.isEmpty
         let label: String = ps.isEmpty ? "一键注入"
             : (ps.count == 1 ? "一键注入" + ps[0].name
                : "一键注入 " + ps.map { $0.name }.joined(separator: " + "))
         return Button {
             guard !ps.isEmpty else { return }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            // 正在注入：点一下重新打开进度页（进度页关了也能回来）
+            if service.busy {
+                showInjectProgress = true
+                return
+            }
             let beauty = ps.contains { $0.page == "beauty" }
             showInjectProgress = true
-            Task { @MainActor in
+            injectSeq += 1
+            let seq = injectSeq
+            injectTask = Task { @MainActor in
                 await service.inject(presets: ps, color: selectedColor, pakID: selectedPakID,
                                      configFile: beauty ? selectedConfigFile : nil,
                                      configZone: beauty ? selectedConfigZone : nil)
                 // 成功/失败结果在进度页上停留一会儿再收起
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                showInjectProgress = false
+                if !Task.isCancelled && injectSeq == seq {
+                    showInjectProgress = false
+                }
             }
         } label: {
             HStack(spacing: 9) {
@@ -1331,7 +1351,7 @@ struct XQInjectView: View {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 17, weight: .bold))
                 }
-                Text(service.busy ? service.statusText : label)
+                Text(service.busy ? "正在注入 · 点此查看进度" : label)
                     .font(.system(size: 17, weight: .heavy))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
@@ -1402,7 +1422,11 @@ struct XQInjectView: View {
 
 struct XQInjectProgressView: View {
     @ObservedObject var service: XQInjectService
+    var onClose: () -> Void = {}
+    var onCancel: () -> Void = {}
     @State private var shown: Double = 0
+    @State private var showCloseDialog = false
+    @State private var showCancelDialog = false
 
     private let bg = Color(red: 0.035, green: 0.035, blue: 0.055)
     private let orange = Color(red: 1.0, green: 0.44, blue: 0.16)
@@ -1415,6 +1439,7 @@ struct XQInjectProgressView: View {
 
     private var finished: Bool { service.stage >= 5 && service.injectErr.isEmpty }
     private var failed: Bool { !service.injectErr.isEmpty }
+    private var running: Bool { !finished && !failed }
     private var cur: Int { max(1, min(5, service.stage == 0 ? 1 : service.stage)) }
 
     private var statusWord: String { finished ? "已完成" : (failed ? "失败" : "处理中") }
@@ -1456,17 +1481,23 @@ struct XQInjectProgressView: View {
                 .blur(radius: 130).offset(x: 150, y: 340)
 
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Text("小秋一键注入")
-                        .font(.system(size: 25, weight: .heavy))
-                        .foregroundColor(.white)
-                    Text(statusWord)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(statusColor)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(statusColor.opacity(0.16)))
-                        .overlay(Capsule().stroke(statusColor.opacity(0.75), lineWidth: 1))
+                ZStack {
+                    HStack(spacing: 10) {
+                        Text("小秋一键注入")
+                            .font(.system(size: 25, weight: .heavy))
+                            .foregroundColor(.white)
+                        Text(statusWord)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(statusColor)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(statusColor.opacity(0.16)))
+                            .overlay(Capsule().stroke(statusColor.opacity(0.75), lineWidth: 1))
+                    }
+                    HStack {
+                        closeButton
+                        Spacer(minLength: 0)
+                    }
                 }
                 .padding(.top, 16)
 
@@ -1495,19 +1526,107 @@ struct XQInjectProgressView: View {
                         .padding(.bottom, 8)
                 }
 
-                Text("自动备份原包 · 请勿关闭")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(Color.white.opacity(0.34))
+                footerArea
                     .padding(.bottom, 22)
             }
             .padding(.horizontal, 34)
         }
         .preferredColorScheme(.dark)
+        .confirmationDialog("注入还在进行，要收起进度页吗？", isPresented: $showCloseDialog, titleVisibility: .visible) {
+            Button("后台运行（继续注入）") { onClose() }
+            Button("取消注入并关闭", role: .destructive) { onCancel() }
+            Button("继续等待", role: .cancel) {}
+        } message: {
+            Text("挂后台会继续把成品跑完，完成后通知你；取消注入会立即中止，不会写入游戏文件")
+        }
+        .confirmationDialog("确定取消本次注入？", isPresented: $showCancelDialog, titleVisibility: .visible) {
+            Button("取消注入", role: .destructive) { onCancel() }
+            Button("继续注入", role: .cancel) {}
+        } message: {
+            Text("会立即中止生成与写入，游戏原文件不会被改动")
+        }
         .onReceive(ticker) { _ in
             let t = target()
             if shown < t { shown += max(0.0012, (t - shown) * 0.12) }
             if shown > t { shown = t }
             if shown > 0.995 && !finished { shown = 0.995 }
+        }
+    }
+
+    private var closeButton: some View {
+        Button {
+            if running { showCloseDialog = true } else { onClose() }
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 14, weight: .heavy))
+                .foregroundColor(.white.opacity(0.82))
+                .frame(width: 38, height: 38)
+                .background(Circle().fill(Color.white.opacity(0.10)))
+                .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭")
+    }
+
+    @ViewBuilder private var footerArea: some View {
+        if running {
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    Button {
+                        onClose()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("后台运行")
+                                .font(.system(size: 15, weight: .bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(RoundedRectangle(cornerRadius: 15).fill(Color.white.opacity(0.10)))
+                        .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.white.opacity(0.16), lineWidth: 1))
+                        .foregroundColor(.white.opacity(0.9))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showCancelDialog = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "xmark.circle")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("取消注入")
+                                .font(.system(size: 15, weight: .bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(RoundedRectangle(cornerRadius: 15).fill(redC.opacity(0.14)))
+                        .overlay(RoundedRectangle(cornerRadius: 15).stroke(redC.opacity(0.5), lineWidth: 1))
+                        .foregroundColor(redC)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("自动备份原包 · 可挂到后台，跑完会通知你")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.34))
+            }
+        } else {
+            VStack(spacing: 12) {
+                Button {
+                    onClose()
+                } label: {
+                    Text(finished ? "完成" : "关闭")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.black.opacity(0.85))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(RoundedRectangle(cornerRadius: 15).fill(finished ? green : Color.white.opacity(0.75)))
+                }
+                .buttonStyle(.plain)
+                Text(finished ? "已自动备份原包 · 重开游戏生效" : "原版已自动备份，失败不影响游戏")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.34))
+            }
         }
     }
 

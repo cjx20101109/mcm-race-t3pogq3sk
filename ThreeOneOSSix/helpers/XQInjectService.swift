@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Darwin
 import CryptoKit
 import Security
@@ -199,6 +200,10 @@ final class XQInjectService: ObservableObject {
     @Published var stage = 0            // 注入阶段：1 校验原版 2 匹配版本 3 生成修改 4 备份原版 5 写入完成
     @Published var progress = 0.0       // 0...1 注入总进度（注入进度页用）
     @Published var injectErr = ""       // 非空 = 本次注入失败原因（注入进度页用）
+    private var injectRunToken = 0      // 每次注入/取消递增，旧任务的收尾不再改状态
+    private var injectCancelFlag = false
+    private var activeDownloadTask: URLSessionDownloadTask?
+    private var injectBgTask: UIBackgroundTaskIdentifier = .invalid
     @Published var originBusy = false
     @Published var originStatus = "点右侧可把本机原版保存到服务器"
     @Published var deviceGameVer = ""
@@ -581,15 +586,29 @@ final class XQInjectService: ObservableObject {
                 configZone: String? = nil, guns: [String] = []) async {
         guard !busy, let primary = presets.first else { return }
         let jobName = presets.map { $0.name }.joined(separator: " + ")
+        var token = 0
         await MainActor.run {
+            injectRunToken += 1
+            token = injectRunToken
+            injectCancelFlag = false
             busy = true
             stage = 1
             progress = 0.06
             injectErr = ""
             statusText = "正在生成 \(jobName)…"
             logLines.removeAll()
+            XQAIChatStore.notifyAuth()
+            beginInjectBackgroundTask()
         }
-        defer { Task { @MainActor in busy = false } }
+        defer {
+            Task { @MainActor in
+                self.endInjectBackgroundTask()
+                if self.injectRunToken == token { self.busy = false }
+            }
+        }
+        func checkCancel() throws {
+            if Task.isCancelled || injectCancelFlag { throw CancellationError() }
+        }
 
         do {
             guard SandboxAccess.probe() else { throw XQInjectError.noAccess }
@@ -662,8 +681,10 @@ final class XQInjectService: ObservableObject {
                 }
                 return r
             }
+            try checkCancel()
             await MainActor.run { if stage <= 2 { stage = 2; progress = max(progress, 0.28) } }
             var (jData, jResp) = try await session.data(for: makeJobRequest())
+            try checkCancel()
             if let h0 = jResp as? HTTPURLResponse, h0.statusCode == 403 {
                 _ = try await ensureAccess(base: base, force: true)
                 (jData, jResp) = try await session.data(for: makeJobRequest())
@@ -691,9 +712,11 @@ final class XQInjectService: ObservableObject {
             } else {
                 throw XQInjectError.downloadFailed("服务器返回的下载链接无效")
             }
+            try checkCancel()
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("xq_inject_\(UUID().uuidString).pak")
             try await downloadWithRetry(dlURL, to: tmp)
+            try checkCancel()
             defer { try? FileManager.default.removeItem(at: tmp) }
             appendLog("成品已下载")
 
@@ -717,18 +740,90 @@ final class XQInjectService: ObservableObject {
 
             appendLog("注入完成，请退出并重新打开游戏")
             await MainActor.run {
+                guard injectRunToken == token else { return }
                 stage = 5
                 progress = 1.0
                 injectErr = ""
                 statusText = "已注入 \(jobName)，请重开游戏"
+                if UIApplication.shared.applicationState != .active {
+                    XQAIChatStore.localNotify("小秋一键注入已完成", "\(jobName) 已注入，重开游戏即可")
+                }
+            }
+        } catch let err where isInjectCancellation(err) {
+            appendLog("已取消注入")
+            await MainActor.run {
+                guard injectRunToken == token else { return }
+                busy = false
+                stage = 0
+                progress = 0
+                injectErr = ""
+                statusText = "已取消注入"
+                injectCancelFlag = false
             }
         } catch let e as XQInjectError {
             appendLog(e.localizedDescription)
-            await MainActor.run { statusText = e.localizedDescription; injectErr = e.localizedDescription }
+            await MainActor.run {
+                guard injectRunToken == token else { return }
+                statusText = e.localizedDescription
+                injectErr = e.localizedDescription
+                if UIApplication.shared.applicationState != .active {
+                    XQAIChatStore.localNotify("小秋一键注入失败", e.localizedDescription)
+                }
+            }
         } catch {
             appendLog(error.localizedDescription)
-            await MainActor.run { statusText = "失败：\(error.localizedDescription)"; injectErr = "失败：\(error.localizedDescription)" }
+            await MainActor.run {
+                guard injectRunToken == token else { return }
+                statusText = "失败：\(error.localizedDescription)"
+                injectErr = "失败：\(error.localizedDescription)"
+                if UIApplication.shared.applicationState != .active {
+                    XQAIChatStore.localNotify("小秋一键注入失败", error.localizedDescription)
+                }
+            }
         }
+    }
+
+    private func isInjectCancellation(_ e: Error) -> Bool {
+        if e is CancellationError { return true }
+        if let u = e as? URLError, u.code == .cancelled { return true }
+        return false
+    }
+
+    /// 用户点「取消注入」：立刻中止等待 / 下载，并复位进度页状态
+    func cancelInject() {
+        injectCancelFlag = true
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        Task { @MainActor in
+            injectRunToken += 1
+            busy = false
+            stage = 0
+            progress = 0
+            injectErr = ""
+            statusText = "已取消注入"
+            endInjectBackgroundTask()
+        }
+    }
+
+    /// 申请后台执行时间：关掉进度页 / 切到后台也能把当前注入跑完
+    @MainActor
+    func beginInjectBackgroundTask() {
+        endInjectBackgroundTask()
+        injectBgTask = UIApplication.shared.beginBackgroundTask(withName: "xq.inject.bg") { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let p = Int((self.progress * 100).rounded())
+                XQAIChatStore.localNotify("小秋一键注入仍在后台处理", "已完成 \(p)%，回到 App 点注入按钮可查看进度")
+                self.endInjectBackgroundTask()
+            }
+        }
+    }
+
+    @MainActor
+    func endInjectBackgroundTask() {
+        guard injectBgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(injectBgTask)
+        injectBgTask = .invalid
     }
 
     // MARK: Local original pak -> server library
@@ -1610,6 +1705,7 @@ final class XQInjectService: ObservableObject {
         var last: Error = XQInjectError.downloadFailed("未知错误")
         var resumeData: Data?
         for i in 1...attempts {
+            if Task.isCancelled || injectCancelFlag { throw CancellationError() }
             do {
                 let tmp: URL = try await withCheckedThrowingContinuation { cont in
                     let task: URLSessionDownloadTask
@@ -1626,8 +1722,10 @@ final class XQInjectService: ObservableObject {
                             self.finishDownload(loc: loc, resp: resp, err: err, cont: cont)
                         }
                     }
+                    self.activeDownloadTask = task
                     task.resume()
                 }
+                self.activeDownloadTask = nil
                 if FileManager.default.fileExists(atPath: dst.path) {
                     try? FileManager.default.removeItem(at: dst)
                 }
@@ -1637,6 +1735,10 @@ final class XQInjectService: ObservableObject {
                 appendLog("成品已下载（\(String(format: "%.1f MB", Double(sz) / 1048576.0))）")
                 return
             } catch {
+                if Task.isCancelled || injectCancelFlag || (error as? URLError)?.code == .cancelled {
+                    self.activeDownloadTask = nil
+                    throw CancellationError()
+                }
                 last = error
                 let ns = error as NSError
                 if let rd = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, rd.count > 0 {
