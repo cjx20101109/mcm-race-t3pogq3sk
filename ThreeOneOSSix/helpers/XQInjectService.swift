@@ -2201,7 +2201,7 @@ final class XQInjectService: ObservableObject {
         let cands = XQInjectService.gamePakCandidates()   // 版本新→旧
         var tried = 0
         for u in cands {
-            if tried >= 3 { break }
+            if tried >= 8 { break }
             let name = u.lastPathComponent
             let lower = name.lowercased()
             guard lower.hasPrefix("game_patch_"), XQInjectService.pakVersionKey(name) != [0, 0, 0, 0] else { continue }
@@ -2213,7 +2213,7 @@ final class XQInjectService: ObservableObject {
             quiet = false
             await loadConfig()
             libShas = Set((clientConfig?.library ?? []).compactMap { $0.sha256?.lowercased() })
-            if libShas.contains(sha) { return }      // 服务端收下并入库 → 收工
+            if libShas.contains(sha) { continue }    // 这个收下了，继续把剩下的新原版也传完
         }
     }
 
