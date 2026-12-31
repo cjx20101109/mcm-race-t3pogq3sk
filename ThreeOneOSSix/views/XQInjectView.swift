@@ -182,7 +182,6 @@ struct XQInjectView: View {
                         statusCard
                         announcementLine
                         if service.authRequired && !service.authorized { authCard }
-                        originCard
                         if !presets.isEmpty {
                             groupTabs
                             if isTestContext {
@@ -227,9 +226,6 @@ struct XQInjectView: View {
                 await service.loadConfig()
                 if selectedPresetID == nil { selectedPresetID = presets.first?.id }
                 await refreshAccess()
-                await service.refreshVerifiedOriginalHealth()
-                // 进页面自动扫描本机原版并存档（还没扫过 / 原版更新 / 被改过时）
-                Task { await service.autoScanOriginalIfNeeded() }
                 Task {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await service.autoSyncOriginalIfNeeded()
@@ -244,12 +240,6 @@ struct XQInjectView: View {
                 if phase == .active {
                     Task {
                         await service.loadConfig()
-                        // 回前台复核本机原版档案（游戏更新 / 原版被改过 → 立刻提示重新扫描）
-                        await service.refreshVerifiedOriginalHealth()
-                        // 回前台如果还没有可用原版档案，自动扫一次并存档
-                        await service.autoScanOriginalIfNeeded()
-                        // 之前是因为没网没同步成功的原版，回前台自动补一次
-                        await service.autoSyncOriginalIfNeeded()
                     }
                 }
             }
@@ -257,15 +247,6 @@ struct XQInjectView: View {
                           allowedContentTypes: configPickTypes,
                           allowsMultipleSelection: false) { result in
                 handleConfigPick(result)
-            }
-            .sheet(isPresented: $showLocalPakSheet, onDismiss: {
-                Task { await service.refreshVerifiedOriginalHealth() }
-            }) { localPakScannerSheet }
-            .alert("请先扫描原版", isPresented: $showScanHint) {
-                Button("去扫描原版") { showLocalPakSheet = true }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("还没保存过本机最新原版，或原版已更新 / 被改过（和谐）。先点「扫描原版」扫一次：确认干净的最新原版会存到本机，之后注入就直接用它上传服务器修改。")
             }
             .fullScreenCover(isPresented: $showInjectProgress) {
                 XQInjectProgressView(service: service, onClose: {
@@ -1435,11 +1416,6 @@ struct XQInjectView: View {
             // 正在注入：点一下重新打开进度页（进度页关了也能回来）
             if service.busy {
                 showInjectProgress = true
-                return
-            }
-            // 没有已校验的本机原版（没扫过 / 原版更新了 / 原版被改过和谐）→ 先提示扫描原版
-            if service.originalHealth == .tampered || service.originalHealth == .updated || !service.verifiedOriginalReady() {
-                showScanHint = true
                 return
             }
             let beauty = ps.contains { $0.page == "beauty" }

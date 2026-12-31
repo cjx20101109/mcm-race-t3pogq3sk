@@ -670,54 +670,9 @@ final class XQInjectService: ObservableObject {
         do {
             guard SandboxAccess.probe() else { throw XQInjectError.noAccess }
 
-            // 0. 本机原版档案复核（没扫描保存过 / 原版文件变了 → 不发改包任务，提示先扫描原版）
-            guard let vf = XQInjectService.loadVerifiedOriginal() else {
-                throw XQInjectError.message("本机还没有已校验的原版。请先点「扫描原版」扫描一次，确认干净后再注入")
-            }
-            let vfURL = URL(fileURLWithPath: vf.path)
-            guard FileManager.default.fileExists(atPath: vf.path),
-                  let vfAttrs = try? FileManager.default.attributesOfItem(atPath: vf.path),
-                  let vfSize = (vfAttrs[.size] as? NSNumber)?.int64Value, vfSize == vf.size else {
-                await dropVerifiedOriginal(.updated)
-                throw XQInjectError.message("本机原版已更新（原版文件不在或大小变了）。请重新扫描最新原版后再注入")
-            }
-            let vfSha = await XQInjectService.sha256HexAsync(of: vfURL)
-            guard vfSha == vf.sha256 else {
-                await markVerifiedOriginalTampered()
-                throw XQInjectError.message("本机原版已被改过（和谐）或内容和上次校验时不一样，已停止注入。请重新扫描原版后再注入")
-            }
-            await MainActor.run { verifiedOriginal = vf }
-            appendLog("本次使用本机原版：\(vf.name)（v\(vf.gamever)，sha \(vf.sha256.prefix(12))…）")
-
+            // 原版不在手机上扫描了：直接用服务器原版库里的原版改（客户端只上传要改的功能配置）
             let base = try await resolveBase()
             _ = try await ensureAccess(base: base)
-
-            // 服务器库里按 sha 精确找同一份原版；没有就当场把手机里这份已校验原版传上去再改
-            if clientConfig == nil { await loadConfig() }
-            func libIDForSha(_ sha: String) -> String {
-                (clientConfig?.library ?? []).first {
-                    ($0.sha256 ?? "").lowercased() == sha.lowercased()
-                }?.id ?? ""
-            }
-            if libIDForSha(vfSha).isEmpty {
-                await MainActor.run { statusText = "正在上传本机原版到服务器…"; progress = max(progress, 0.14) }
-                await syncLocalOriginal(specific: vfURL, fromInject: true)
-                await loadConfig()
-                if libIDForSha(vfSha).isEmpty {
-                    // 服务端没收这份（例如本机原版是 map_mode_* 这类非 game_patch 大包）→ 不拦注入，改用服务器库里的原版继续
-                    if !(clientConfig?.library ?? []).isEmpty {
-                        appendLog("本机原版未能入库（\(originStatus)），改用服务器库里的原版继续改")
-                        await MainActor.run { originStatus = "" }
-                    } else {
-                        throw XQInjectError.message("本机原版上传失败（\(originStatus)）。请检查网络或重新扫描原版后再试")
-                    }
-                } else {
-                    appendLog("本机原版已上传服务器并入库（sha \(vfSha.prefix(12))…）")
-                }
-            } else {
-                appendLog("服务器库已有同一份原版，直接改")
-            }
-
             await MainActor.run { if stage < 2 { stage = 2; progress = 0.24 } }
             let cname = color?.name ?? "默认"
             let deviceVer = XQInjectService.deviceGameVer()
