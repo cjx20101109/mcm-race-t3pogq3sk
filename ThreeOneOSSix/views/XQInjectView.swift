@@ -456,7 +456,7 @@ struct XQInjectView: View {
         case .tampered:
             return "原版已被改过（和谐），注入已停用 · 点「清除记录」后进游戏重新更新，再点「扫描原版」"
         case .updated:
-            return "原版已更新或文件不在了 · 请重新扫描最新原版"
+            return "原版未通过校验或已更新 · 进游戏重新更新后再点「扫描原版」"
         case .ok:
             if let v = service.verifiedOriginal {
                 if FileManager.default.fileExists(atPath: v.path) {

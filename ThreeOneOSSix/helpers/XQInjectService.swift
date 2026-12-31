@@ -1437,11 +1437,18 @@ final class XQInjectService: ObservableObject {
         let strictAny = sorted.filter { XQInjectService.isStrictOriginal($0) }
         let located: XQLocalPak?
         var tamperedNote = ""
+        var softNote = ""
         if let s = newestBigStrict.first {
             located = s
         } else if let t = newestBigPatches.first {
             located = t
-            tamperedNote = "⚠️ 最新主包 \(t.name) 未通过原版校验（疑似已被改过 / 和谐），不能当原版。已清空本机原版档案，请恢复干净原版后重新扫描"
+            // 只在有硬证据（旁边有注入前备份 .xqbak_<name>）时才判「改过 / 和谐」；
+            // 探针没扫出核心资源只算「需重扫」，不冤枉成被改过，也不锁死
+            if XQInjectService.backupExists(nextTo: t.url) {
+                tamperedNote = "⚠️ 最新主包 \(t.name) 是小秋注入过的包（旁边有注入前备份），不能当原版。点下面「还原原版（用备份）」一键换回干净原版；或进游戏重新更新后再扫描"
+            } else {
+                softNote = "⚠️ 最新主包 \(t.name)（\(String(format: "%.1f", t.sizeMB)) MB）没扫出完整的枪械蓝图 / 核心资源——可能还没更新完，或包被别的工具改过。进游戏把资源更新完再点「扫描原版」；确定没改过就展开核对"
+            }
         } else if let s = strictAny.first {
             located = s
         } else {
@@ -1460,6 +1467,8 @@ final class XQInjectService: ObservableObject {
                     localPakScanStatus = tamperedNote
                     tamperedPakName = hit.name
                     tamperedBackupReady = XQInjectService.backupExists(nextTo: hit.url)
+                } else if !softNote.isEmpty {
+                    localPakScanStatus = softNote
                 } else {
                     let tag = hit.hasAUG ? "AUG + \(hit.guns.count) 把枪" : "\(hit.guns.count) 把枪（\(hit.guns.prefix(3).joined(separator: "/"))）"
                     localPakScanStatus = "已自动定位原版：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)）\(locatedStrict ? "，正在存到 App 文件并上传…" : "（体积小于 20MB 或缺核心资源，未通过原版校验，请展开核对）")，共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
@@ -1470,11 +1479,23 @@ final class XQInjectService: ObservableObject {
         }
         appendLog("Paks 扫描完成：\(sorted.count) 个文件，解包 \(totalBlocks) 块，主武器蓝图命中 \(gunList.count) 个，含 AUG \(augCount) 个，皮肤条目 \(totalSkins) 条\(located.map { "；自动定位 \($0.name)" } ?? "")")
 
-        // 最新主包是改过的 / 和谐的包：清空本机原版档案，提示重新扫描干净原版，不上传
+        // 最新主包是注入过的包（有注入前备份）：清档案标红，提示一键还原；不上传
         if !tamperedNote.isEmpty {
             appendLog(tamperedNote)
             await dropVerifiedOriginal(.tampered)
             if let t = located { XQInjectService.storeTamperedFingerprint(of: t.url) }
+            return
+        }
+        // 最新主包没扫出完整核心（软状态「需重扫」）：不自动上传，不判被改过
+        if !softNote.isEmpty {
+            appendLog(softNote)
+            await dropVerifiedOriginal(.updated)
+            return
+        }
+        // 命中的包没通过严格校验（体积太小 / 缺枪械蓝图或核心资源）：不自动上传
+        if let hit = located, !XQInjectService.isStrictOriginal(hit) {
+            appendLog("\(hit.name) 未通过原版校验（缺核心资源或体积太小），未自动上传")
+            await dropVerifiedOriginal(.updated)
             return
         }
         // 严格校验通过的原版 → 复制进 App 自带文件 + 存档案 + 上传（之后注入直接用这份，不用再扫）
@@ -1933,7 +1954,11 @@ final class XQInjectService: ObservableObject {
                         lastErr = "remod"
                         if XQVerifiedOriginalStore.load()?.name == name || specific != nil {
                             await dropVerifiedOriginal(.tampered)
-                            await MainActor.run { originStatus = "本机 \(name) 已被改过（和谐），不能当原版。已清空本机原版档案，请恢复干净原版后重新扫描" }
+                            await MainActor.run {
+                                tamperedPakName = name
+                                tamperedBackupReady = XQInjectService.backupExists(nextTo: url)
+                                originStatus = "本机 \(name) 已被改过（和谐），不能当原版。点下面「还原原版（用备份）」一键换回干净原版，或进游戏重新更新后再扫描"
+                            }
                         }
                         break
                     }
@@ -1989,7 +2014,7 @@ final class XQInjectService: ObservableObject {
         let now = Date().timeIntervalSince1970
         let last = UserDefaults.standard.double(forKey: "xq.autoScanAt")
         // 60 秒内刚自动扫过一次（例如没找到 pak / 未授权）不重复空转；原版被改过就每次进都重扫
-        if last > 0, now - last < 60, originalHealth == .none { return }
+        if last > 0, now - last < 60, originalHealth == .none || originalHealth == .updated { return }
         UserDefaults.standard.set(now, forKey: "xq.autoScanAt")
         await MainActor.run { originStatus = "正在自动扫描本机原版…" }
         appendLog("进入注入页：自动扫描本机原版并存档")
