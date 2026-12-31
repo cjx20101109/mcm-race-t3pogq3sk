@@ -186,6 +186,13 @@ struct XQLocalPak: Identifiable {
     }
 }
 
+/// 原版快检的一行结果（每个包一行）
+struct XQFastLine: Identifiable {
+    let id = UUID()
+    let text: String
+    let ok: Bool
+}
+
 /// 本机已校验原版档案：原版 pak 本来就在游戏目录里（不复制 GB 级大文件，只登记指纹）。
 /// 注入时按这份档案直接找到手机里那个已确认干净的原版：文件大小 / mtime / sha256 复核一致
 /// 才算数，再上传服务器（库里没有时）或复用库里同一份 sha 的原版去改。
@@ -272,6 +279,15 @@ final class XQInjectService: ObservableObject {
     @Published var localPakAutoUpload = false    // 是否已自动开始上传定位到的包
     @Published var localPakExtended = false      // 默认只扫 Paks 目录；true 才扩到游戏 Documents 与游戏本体 .app
     @Published var localPakDeep = true           // 默认彻底解包（60 秒/30 万块，不限体积）；false=每个文件 8 秒/5000 块上限
+
+    // 原版快检：只列目录 + 算 sha256（不解包、不扫分块），通常 1~3 秒出结果
+    @Published var fastCheckBusy = false
+    @Published var fastCheckSummary = ""
+    @Published var fastCheckLines: [XQFastLine] = []
+    @Published var fastCheckState = ""           // checking / clean / new / modified / none / error
+    @Published var fastCheckUploadURL: URL?      // 服务器库还没有的新原版（可一键上传）
+    @Published var fastCheckBackupName = ""      // 被改过且旁边有注入前备份 .xqbak_ 的包名
+    @Published var fastCheckSec = 0.0
     private var originSyncRetryable = false   // 本次同步是否只是「网络没连上」（是的话自动同步不记账，回前台会再试）
     @Published var configBusy = false
     @Published var configStatus = ""
@@ -2014,6 +2030,157 @@ final class XQInjectService: ObservableObject {
         if !originSyncRetryable {
             UserDefaults.standard.set(today, forKey: keyDay)
             UserDefaults.standard.set(ver, forKey: keyVer)
+        }
+    }
+
+    // MARK: - 原版快检（很快：只 stat + 算 sha256，不解包、不扫 zlib 分块）
+
+    /// 原版快检：1~3 秒判断手机里的原版是「干净 / 被改过（和谐） / 服务器还没有的新原版」。
+    /// 只对 2~4 个候选包算 sha256（和服务器库 sha 对一下），完全不碰解包，所以不会像深度扫描那样卡很久。
+    func fastCheckOriginal() async {
+        guard !fastCheckBusy, !busy, !originBusy else { return }
+        let t0 = Date()
+        await MainActor.run {
+            fastCheckBusy = true
+            fastCheckState = "checking"
+            fastCheckSummary = "正在快检原版（只看文件名 + 算 sha256，不解包）…"
+            fastCheckLines = []
+            fastCheckUploadURL = nil
+            fastCheckBackupName = ""
+        }
+        defer { Task { @MainActor in self.fastCheckBusy = false } }
+        do {
+            let okAccess = await Task.detached(priority: .userInitiated) { SandboxAccess.probe() }.value
+            guard okAccess else { throw XQInjectError.noAccess }
+            let cands = XQInjectService.gamePakCandidates()
+            guard !cands.isEmpty else {
+                await MainActor.run {
+                    fastCheckState = "none"
+                    fastCheckSec = Date().timeIntervalSince(t0)
+                    fastCheckSummary = "没找到游戏 pak。先打开一次和平精英让它下载资源，再点「快检」"
+                }
+                return
+            }
+            if clientConfig == nil { await loadConfig() }
+            let lib = clientConfig?.library ?? []
+            let libShas = Set(lib.compactMap { $0.sha256?.lowercased() })
+            let libVers = Set(lib.compactMap { $0.gamever })
+            let fm = FileManager.default
+            func sz(_ u: URL) -> Int64 {
+                ((try? fm.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value) ?? 0
+            }
+            func verOf(_ u: URL) -> String {
+                let v = XQInjectService.pakVersionKey(u.lastPathComponent)
+                return v == [0, 0, 0, 0] ? "" : v.map { String($0) }.joined(separator: ".")
+            }
+            func mb(_ n: Int64) -> String { String(format: "%.1f MB", Double(n) / 1048576.0) }
+
+            // 按版本分组（gamePakCandidates 已按版本新→旧排好）
+            var groups: [(ver: String, urls: [URL])] = []
+            for u in cands {
+                let v = verOf(u)
+                if let i = groups.firstIndex(where: { $0.ver == v }) { groups[i].urls.append(u) }
+                else { groups.append((v, [u])) }
+            }
+            // 只检这几个：① 最新版里最大的包 ② 最新「完整包」(>=20MB) ③ 服务器库里的完整底包（手机上还有同名的才算）
+            var todo: [URL] = []
+            func add(_ u: URL) { if !todo.contains(where: { $0.path == u.path }) { todo.append(u) } }
+            if let g0 = groups.first, let big = g0.urls.max(by: { sz($0) < sz($1) }) { add(big) }
+            if let gBig = groups.first(where: { g in g.urls.contains { sz($0) >= 20 << 20 } }),
+               let b = gBig.urls.filter({ sz($0) >= 20 << 20 }).max(by: { sz($0) < sz($1) }) { add(b) }
+            for it in lib where (it.size ?? 0) >= 20 << 20 {
+                if let n = it.name, let hit = cands.first(where: { $0.lastPathComponent == n }) { add(hit) }
+            }
+
+            var lines: [XQFastLine] = []
+            var anyModified = false
+            var backupName = ""
+            var newURL: URL?
+            var newSize: Int64 = 0
+            for u in todo {
+                let name = u.lastPathComponent
+                let size = sz(u)
+                let ver = verOf(u)
+                let sha = (await XQInjectService.sha256HexAsync(of: u)).lowercased()
+                let hasBackup = XQInjectService.backupExists(nextTo: u)
+                let tag = size >= 20 << 20 ? "完整包" : "增量补丁"
+                var stateText = ""
+                var ok = false
+                if sha.isEmpty {
+                    stateText = "读不出内容（权限不够）"
+                } else if libShas.contains(sha) {
+                    stateText = "和服务器库一致，干净 ✓"
+                    ok = true
+                } else if hasBackup {
+                    stateText = "被改过（和谐）· 旁边有注入前备份，可一键还原"
+                    anyModified = true
+                    if backupName.isEmpty { backupName = name }
+                } else if !ver.isEmpty, libVers.contains(ver) {
+                    stateText = "同版本服务器有原版，但这份 sha 对不上 → 被改过（和谐）"
+                    anyModified = true
+                } else {
+                    stateText = "服务器库还没有这个版本 → 新原版，可上传"
+                    if newURL == nil || size > newSize { newURL = u; newSize = size }
+                }
+                lines.append(XQFastLine(
+                    text: "v\(ver.isEmpty ? "?" : ver) · \(name)（\(mb(size))，\(tag)）· \(stateText)",
+                    ok: ok))
+            }
+            let sec = Date().timeIntervalSince(t0)
+            var summary = ""
+            var state = "clean"
+            if anyModified {
+                state = "modified"
+                summary = backupName.isEmpty
+                    ? "发现被改过（和谐）的包，没有注入前备份 → 进游戏重新更新后再快检"
+                    : "发现被改过（和谐）的包，旁边的注入前备份可用 → 点「还原原版」换回干净原版"
+            } else if newURL != nil {
+                state = "new"
+                summary = "本机有服务器还没有的新原版 → 点「上传新原版到服务器」入库，经典美化/内透就会用这份新底包"
+            } else {
+                summary = "本机原版和服务器库一致 ✓"
+            }
+            await MainActor.run {
+                fastCheckLines = lines
+                fastCheckSummary = summary
+                fastCheckState = state
+                fastCheckSec = sec
+                fastCheckUploadURL = newURL
+                fastCheckBackupName = backupName
+            }
+            appendLog("原版快检（\(String(format: "%.1f", sec))s）：" + lines.map { $0.text }.joined(separator: " | ") + " → " + summary)
+        } catch let e as XQInjectError {
+            await MainActor.run {
+                fastCheckState = "error"
+                fastCheckSummary = e.localizedDescription
+                fastCheckSec = Date().timeIntervalSince(t0)
+            }
+        } catch {
+            await MainActor.run {
+                fastCheckState = "error"
+                fastCheckSummary = "快检失败：\(error.localizedDescription)"
+                fastCheckSec = Date().timeIntervalSince(t0)
+            }
+        }
+    }
+
+    /// 快检命中的新原版 → 传给服务器校验入库（服务端判干净即进库，判改过会回 remod）
+    func uploadFastCheckOriginal(_ url: URL) async {
+        await syncLocalOriginal(specific: url)
+        await loadConfig()
+        let st = originStatus
+        let name = url.lastPathComponent
+        await MainActor.run {
+            if st.contains("已保存到服务器") {
+                fastCheckUploadURL = nil
+                fastCheckState = "clean"
+                fastCheckSummary = "已上传入库：\(name) → 服务器现在会用这份新原版当底包"
+            } else if st.contains("改过") || st.contains("和谐") {
+                fastCheckState = "modified"
+                fastCheckSummary = "服务端判 \(name) 是改过的包（和谐），没入库；请恢复干净原版后再快检"
+            } else {
+                fastCheckSummary = "上传没完成：\(st)"
+            }
         }
     }
 

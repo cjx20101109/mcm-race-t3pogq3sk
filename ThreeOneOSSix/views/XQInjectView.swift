@@ -197,6 +197,7 @@ struct XQInjectView: View {
                         }
                         if selectedPreset != nil { colorRow }
                         if showAdvanced { advancedCard }
+                        if !isTestContext { fastCheckCard }
                         if !isTestContext { injectButton }
                         logCard
                         footNote
@@ -226,6 +227,7 @@ struct XQInjectView: View {
                 await service.loadConfig()
                 if selectedPresetID == nil { selectedPresetID = presets.first?.id }
                 await refreshAccess()
+                await service.fastCheckOriginal()
                 Task {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await service.autoSyncOriginalIfNeeded()
@@ -1403,6 +1405,114 @@ struct XQInjectView: View {
     }
 
     // MARK: - Inject button
+
+    // MARK: - 原版快检（只看文件名 + 算 sha256，不解包，几秒出结果）
+
+    private var fastCheckCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.circle.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(accent)
+                Text("原版快检")
+                    .font(.system(size: 13, weight: .bold))
+                if service.fastCheckSec > 0 {
+                    Text(String(format: "%.1f 秒", service.fastCheckSec))
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(.tertiarySystemGroupedBackground))
+                        .foregroundColor(.secondary)
+                        .cornerRadius(5)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Task { await service.fastCheckOriginal() }
+                } label: {
+                    Group {
+                        if service.fastCheckBusy {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Text("快检").font(.caption2.bold())
+                        }
+                    }
+                    .frame(width: 52)
+                    .padding(.vertical, 6)
+                    .background(accent.opacity(0.16))
+                    .foregroundColor(accentDeep)
+                    .cornerRadius(8)
+                }
+                .disabled(service.fastCheckBusy || service.busy || service.originBusy)
+            }
+            if !service.fastCheckSummary.isEmpty {
+                Text(service.fastCheckSummary)
+                    .font(.caption2)
+                    .foregroundColor(service.fastCheckState == "modified" ? .red : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(service.fastCheckLines) { ln in
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: ln.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(ln.ok ? Color(red: 0.05, green: 0.60, blue: 0.32) : Color.orange)
+                    Text(ln.text)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let u = service.fastCheckUploadURL {
+                Button {
+                    Task {
+                        await service.uploadFastCheckOriginal(u)
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        await service.fastCheckOriginal()
+                    }
+                } label: {
+                    Group {
+                        if service.originBusy {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Label("上传新原版到服务器", systemImage: "arrow.up.circle.fill")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(red: 0.20, green: 0.52, blue: 1.0))
+                                .foregroundColor(.white)
+                                .cornerRadius(8)
+                        }
+                    }
+                }
+                .disabled(service.originBusy || service.busy)
+            }
+            if service.fastCheckState == "modified", !service.fastCheckBackupName.isEmpty {
+                Button {
+                    Task {
+                        _ = await service.restoreOriginalPak(target: service.fastCheckBackupName)
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        await service.fastCheckOriginal()
+                    }
+                } label: {
+                    Label("还原原版（用备份）", systemImage: "arrow.counterclockwise")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.05, green: 0.60, blue: 0.32).opacity(0.16))
+                        .foregroundColor(Color(red: 0.05, green: 0.50, blue: 0.28))
+                        .cornerRadius(8)
+                }
+                .disabled(service.busy || service.originBusy)
+            }
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(accent.opacity(0.18), lineWidth: 1)
+        )
+        .cornerRadius(16)
+        .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
+    }
 
     private var injectButton: some View {
         let ps = injectablePresets
