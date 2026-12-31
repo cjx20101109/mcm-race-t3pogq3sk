@@ -261,6 +261,8 @@ final class XQInjectService: ObservableObject {
     private var injectBgTask: UIBackgroundTaskIdentifier = .invalid
     @Published var originBusy = false
     @Published var originStatus = "点右侧可把本机原版保存到服务器"
+    @Published var tamperedPakName = ""          // 被判定「改过 / 和谐」的原版包名（用于还原备份、提示）
+    @Published var tamperedBackupReady = false   // 这份改过的包旁边还有注入前备份 .xqbak_<name>，可一键还原
     @Published var deviceGameVer = ""
     @Published var localPakScanBusy = false
     @Published var localPakScanStatus = ""
@@ -1456,6 +1458,8 @@ final class XQInjectService: ObservableObject {
             if let hit = located {
                 if !tamperedNote.isEmpty {
                     localPakScanStatus = tamperedNote
+                    tamperedPakName = hit.name
+                    tamperedBackupReady = XQInjectService.backupExists(nextTo: hit.url)
                 } else {
                     let tag = hit.hasAUG ? "AUG + \(hit.guns.count) 把枪" : "\(hit.guns.count) 把枪（\(hit.guns.prefix(3).joined(separator: "/"))）"
                     localPakScanStatus = "已自动定位原版：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)）\(locatedStrict ? "，正在存到 App 文件并上传…" : "（体积小于 20MB 或缺核心资源，未通过原版校验，请展开核对）")，共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
@@ -1470,6 +1474,7 @@ final class XQInjectService: ObservableObject {
         if !tamperedNote.isEmpty {
             appendLog(tamperedNote)
             await dropVerifiedOriginal(.tampered)
+            if let t = located { XQInjectService.storeTamperedFingerprint(of: t.url) }
             return
         }
         // 严格校验通过的原版 → 复制进 App 自带文件 + 存档案 + 上传（之后注入直接用这份，不用再扫）
@@ -1567,6 +1572,17 @@ final class XQInjectService: ObservableObject {
     /// 原版内容 sha 变了（被改过 / 和谐）→ 档案标红，要求重新扫描
     @MainActor func markVerifiedOriginalTampered() {
         originalHealth = .tampered
+        if tamperedPakName.isEmpty {
+            if let v = verifiedOriginal ?? XQVerifiedOriginalStore.load() {
+                tamperedPakName = v.name
+                tamperedBackupReady = XQInjectService.backupExists(nextTo: URL(fileURLWithPath: v.path))
+            }
+        }
+    }
+
+    static func backupExists(nextTo pak: URL) -> Bool {
+        let bk = pak.deletingLastPathComponent().appendingPathComponent(".xqbak_\(pak.lastPathComponent)")
+        return FileManager.default.fileExists(atPath: bk.path)
     }
 
     /// 复核本机原版档案：文件没了/大小变 → updated；整包 sha 变了 → tampered（被改过/和谐）
@@ -1589,6 +1605,8 @@ final class XQInjectService: ObservableObject {
                 originalHealth = .ok
             } else {
                 originalHealth = .tampered
+                tamperedPakName = v.name
+                tamperedBackupReady = XQInjectService.backupExists(nextTo: URL(fileURLWithPath: v.path))
                 originStatus = "本机原版已被改过（和谐），请重新扫描原版"
             }
         }
@@ -1609,8 +1627,92 @@ final class XQInjectService: ObservableObject {
         let rec = XQVerifiedOriginal(name: name, path: url.path, size: size, mtime: mtime,
                                      sha256: sha, gamever: ver, savedAt: Date().timeIntervalSince1970)
         XQVerifiedOriginalStore.save(rec)
-        await MainActor.run { verifiedOriginal = rec; originalHealth = .ok }
+        await MainActor.run {
+            verifiedOriginal = rec; originalHealth = .ok
+            tamperedPakName = ""; tamperedBackupReady = false
+            UserDefaults.standard.removeObject(forKey: XQInjectService.tamperedFpKey)
+            UserDefaults.standard.set(false, forKey: XQInjectService.tamperedSuppressKey)
+        }
         return rec
+    }
+
+    // MARK: 被改过（和谐）记录清理 / 备份还原
+
+    static let tamperedFpKey = "xq.tamperedFp"
+    static let tamperedSuppressKey = "xq.tamperedSuppress"
+
+    static func pakFingerprint(_ url: URL) -> String {
+        let a = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let sz = (a?[.size] as? NSNumber)?.int64Value ?? 0
+        let mt = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.lastPathComponent)|\(sz)|\(Int(mt))"
+    }
+
+    static func storeTamperedFingerprint(of url: URL) {
+        UserDefaults.standard.set(pakFingerprint(url), forKey: tamperedFpKey)
+        UserDefaults.standard.set(false, forKey: tamperedSuppressKey)
+    }
+
+    /// 设备上最新的大号 game_patch（>=20MB）指纹：用来判断用户「进游戏重新更新」后文件是否真的换了
+    static func newestBigPatchFingerprint() -> String {
+        var bestVer = [0, 0, 0, 0]
+        var bestURL: URL?
+        for u in gamePakCandidates() {
+            let n = u.lastPathComponent.lowercased()
+            guard n.hasPrefix("game_patch_"), n.hasSuffix(".pak") else { continue }
+            let a = try? FileManager.default.attributesOfItem(atPath: u.path)
+            let sz = (a?[.size] as? NSNumber)?.int64Value ?? 0
+            guard sz >= 20 * 1024 * 1024 else { continue }
+            let v = pakVersionKey(u.lastPathComponent)
+            guard v != [0, 0, 0, 0] else { continue }
+            var newer = bestURL == nil
+            if !newer {
+                for i in 0..<4 where v[i] != bestVer[i] { newer = v[i] > bestVer[i]; break }
+            }
+            if newer { bestVer = v; bestURL = u }
+        }
+        guard let b = bestURL else { return "" }
+        return pakFingerprint(b)
+    }
+
+    /// 点「清除记录」：删掉「被改过」的记录并暂停自动扫描，直到游戏文件真的更新过（或用户手动点「扫描原版」）
+    @MainActor func clearTamperedRecord() {
+        XQVerifiedOriginalStore.clear()
+        verifiedOriginal = nil
+        originalHealth = .none
+        tamperedPakName = ""
+        tamperedBackupReady = false
+        localPakScanStatus = ""
+        originStatus = "已清除「被改过」记录 · 进游戏重新更新后再点「扫描原版」"
+        if let old = UserDefaults.standard.string(forKey: XQInjectService.tamperedFpKey), !old.isEmpty {
+            UserDefaults.standard.set(true, forKey: XQInjectService.tamperedSuppressKey)
+        }
+        UserDefaults.standard.removeObject(forKey: "xq.autoScanAt")
+        appendLog("已清除原版的「被改过」记录：等游戏重新更新完，再扫描原版即可")
+    }
+
+    /// 用注入前备份 .xqbak_<name> 把改过的原版换回干净原版（等价于「把改过的删了，换回原版」）
+    @discardableResult
+    func restoreTamperedOriginal() async -> String {
+        let msg = await restoreOriginalPak(target: tamperedPakName.isEmpty ? "all" : tamperedPakName)
+        appendLog(msg)
+        if msg.hasPrefix("已还原原版") {
+            await MainActor.run {
+                XQVerifiedOriginalStore.clear()
+                verifiedOriginal = nil
+                originalHealth = .none
+                tamperedPakName = ""
+                tamperedBackupReady = false
+                originStatus = "\(msg) 正在重新扫描原版…"
+                UserDefaults.standard.removeObject(forKey: XQInjectService.tamperedFpKey)
+                UserDefaults.standard.set(false, forKey: XQInjectService.tamperedSuppressKey)
+                UserDefaults.standard.removeObject(forKey: "xq.autoScanAt")
+            }
+            await scanAllLocalPaks()
+        } else {
+            await MainActor.run { originStatus = msg }
+        }
+        return msg
     }
 
     /// 扫描本机最新 game*.pak，取出游戏四段版本号（如 1.39.13.16410）；
@@ -1876,6 +1978,14 @@ final class XQInjectService: ObservableObject {
     func autoScanOriginalIfNeeded() async {
         guard !busy, !originBusy, !localPakScanBusy else { return }
         if verifiedOriginalReady() { return }
+        // 手动清过「被改过」记录：游戏文件还没变（还没进游戏重新更新）就不自动重扫，免得立刻又标红
+        if originalHealth == .none, UserDefaults.standard.bool(forKey: XQInjectService.tamperedSuppressKey) {
+            let old = UserDefaults.standard.string(forKey: XQInjectService.tamperedFpKey) ?? ""
+            let cur = XQInjectService.newestBigPatchFingerprint()
+            if !old.isEmpty && old == cur { return }
+            UserDefaults.standard.set(false, forKey: XQInjectService.tamperedSuppressKey)
+            UserDefaults.standard.removeObject(forKey: XQInjectService.tamperedFpKey)
+        }
         let now = Date().timeIntervalSince1970
         let last = UserDefaults.standard.double(forKey: "xq.autoScanAt")
         // 60 秒内刚自动扫过一次（例如没找到 pak / 未授权）不重复空转；原版被改过就每次进都重扫

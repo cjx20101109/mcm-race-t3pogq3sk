@@ -454,7 +454,7 @@ struct XQInjectView: View {
         if !idleText { return st }
         switch service.originalHealth {
         case .tampered:
-            return "原版已被改过（和谐）· 请重新扫描原版"
+            return "原版已被改过（和谐），注入已停用 · 点「清除记录」后进游戏重新更新，再点「扫描原版」"
         case .updated:
             return "原版已更新或文件不在了 · 请重新扫描最新原版"
         case .ok:
@@ -472,6 +472,7 @@ struct XQInjectView: View {
     }
 
     private var originCard: some View {
+        VStack(spacing: 8) {
         HStack(spacing: 10) {
             ZStack {
                 Circle()
@@ -532,6 +533,50 @@ struct XQInjectView: View {
                 }
                 .disabled(service.originBusy || service.busy)
             }
+        }
+        if service.originalHealth == .tampered || service.tamperedBackupReady {
+            HStack(spacing: 8) {
+                Button {
+                    Task { @MainActor in service.clearTamperedRecord() }
+                } label: {
+                    Label("清除记录", systemImage: "trash")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemGroupedBackground))
+                        .foregroundColor(.secondary)
+                        .cornerRadius(8)
+                }
+                if service.tamperedBackupReady {
+                    Button {
+                        Task { await service.restoreTamperedOriginal() }
+                    } label: {
+                        Group {
+                            if service.originBusy || service.busy {
+                                ProgressView().scaleEffect(0.8)
+                            } else {
+                                Label("还原原版（用备份）", systemImage: "arrow.counterclockwise")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color(red: 0.05, green: 0.60, blue: 0.32).opacity(0.16))
+                                    .foregroundColor(Color(red: 0.05, green: 0.50, blue: 0.28))
+                                    .cornerRadius(8)
+                            }
+                        }
+                    }
+                    .disabled(service.busy || service.originBusy)
+                }
+                Spacer(minLength: 0)
+                if !service.tamperedPakName.isEmpty {
+                    Text(service.tamperedPakName)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
         }
         .padding(12)
         .background(Color(.secondarySystemGroupedBackground))
