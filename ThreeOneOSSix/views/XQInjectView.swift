@@ -197,7 +197,6 @@ struct XQInjectView: View {
                         }
                         if selectedPreset != nil { colorRow }
                         if showAdvanced { advancedCard }
-                        if !isTestContext { fastCheckCard }
                         if !isTestContext { injectButton }
                         logCard
                         footNote
@@ -227,10 +226,9 @@ struct XQInjectView: View {
                 await service.loadConfig()
                 if selectedPresetID == nil { selectedPresetID = presets.first?.id }
                 await refreshAccess()
-                await service.fastCheckOriginal()
                 Task {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    await service.autoSyncOriginalIfNeeded()
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    await service.silentScanOriginal()
                 }
             }
             .refreshable {

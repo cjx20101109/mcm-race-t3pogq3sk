@@ -288,6 +288,8 @@ final class XQInjectService: ObservableObject {
     @Published var fastCheckUploadURL: URL?      // 服务器库还没有的新原版（可一键上传）
     @Published var fastCheckBackupName = ""      // 被改过且旁边有注入前备份 .xqbak_ 的包名
     @Published var fastCheckSec = 0.0
+    private var quiet = false               // 静默模式：不上日志、不显示
+    private var lastSilentScanAt: Double = 0
     private var originSyncRetryable = false   // 本次同步是否只是「网络没连上」（是的话自动同步不记账，回前台会再试）
     @Published var configBusy = false
     @Published var configStatus = ""
@@ -492,6 +494,7 @@ final class XQInjectService: ObservableObject {
     }
 
     private func appendLog(_ s: String) {
+        if quiet { return }
         let line = "[\(formatTime())] \(s)"
         DispatchQueue.main.async {
             self.logLines.append(line)
@@ -2181,6 +2184,36 @@ final class XQInjectService: ObservableObject {
             } else {
                 fastCheckSummary = "上传没完成：\(st)"
             }
+        }
+    }
+
+    /// 静默原版扫描（不显示、不解包、不进日志）：进 App 时后台悄悄跑，
+    /// 找到手机里服务器库还没有的 game_patch 原版（sha 对不上库）就直接上传入库。
+    func silentScanOriginal() async {
+        guard !busy, !originBusy, !localPakScanBusy else { return }
+        let now = Date().timeIntervalSince1970
+        if lastSilentScanAt > 0, now - lastSilentScanAt < 600 { return }
+        lastSilentScanAt = now
+        let okAccess = await Task.detached(priority: .utility) { SandboxAccess.probe() }.value
+        guard okAccess else { return }
+        if clientConfig == nil { await loadConfig() }
+        var libShas = Set((clientConfig?.library ?? []).compactMap { $0.sha256?.lowercased() })
+        let cands = XQInjectService.gamePakCandidates()   // 版本新→旧
+        var tried = 0
+        for u in cands {
+            if tried >= 3 { break }
+            let name = u.lastPathComponent
+            let lower = name.lowercased()
+            guard lower.hasPrefix("game_patch_"), XQInjectService.pakVersionKey(name) != [0, 0, 0, 0] else { continue }
+            let sha = (await XQInjectService.sha256HexAsync(of: u)).lowercased()
+            guard !sha.isEmpty, !libShas.contains(sha) else { continue }
+            tried += 1
+            quiet = true
+            await syncLocalOriginal(specific: u)
+            quiet = false
+            await loadConfig()
+            libShas = Set((clientConfig?.library ?? []).compactMap { $0.sha256?.lowercased() })
+            if libShas.contains(sha) { return }      // 服务端收下并入库 → 收工
         }
     }
 
