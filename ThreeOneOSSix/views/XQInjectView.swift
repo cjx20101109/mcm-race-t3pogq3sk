@@ -460,7 +460,8 @@ struct XQInjectView: View {
         case .ok:
             if let v = service.verifiedOriginal {
                 if FileManager.default.fileExists(atPath: v.path) {
-                    return "已存本机原版：\(v.name)（v\(v.gamever) · \(String(v.sha256.prefix(8)))…）· 注入直接用"
+                    let inApp = v.path.contains("/xq_original/")
+                    return "已存\(inApp ? "App 文件" : "本机")：\(v.name)（v\(v.gamever) · \(String(v.sha256.prefix(8)))…）· 注入直接用"
                 }
                 return "原版已更新（\(v.name) 不在了），请重新扫描最新原版"
             }
