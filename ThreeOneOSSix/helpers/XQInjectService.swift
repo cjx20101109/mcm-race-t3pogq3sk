@@ -100,6 +100,7 @@ enum XQInjectError: LocalizedError {
     case serverError(String)
     case downloadFailed(String)
     case replaceFailed(String)
+    case message(String)
 
     var errorDescription: String? {
         switch self {
@@ -107,6 +108,7 @@ enum XQInjectError: LocalizedError {
         case .noAccess: return "文件权限未就绪，请重开 App 或稍后点「重新检测」"
         case .noGamePak: return "没找到游戏 pak。请先打开一次和平精英让它下载资源，再点注入"
         case .serverError(let s): return "服务器：\(s)"
+        case .message(let s): return s
         case .downloadFailed(let s): return "下载失败：\(s)"
         case .replaceFailed(let s): return "写入游戏目录失败：\(s)"
         }
@@ -184,6 +186,32 @@ struct XQLocalPak: Identifiable {
     }
 }
 
+/// 本机已校验原版档案：原版 pak 本来就在游戏目录里（不复制 GB 级大文件，只登记指纹）。
+/// 注入时按这份档案直接找到手机里那个已确认干净的原版：文件大小 / mtime / sha256 复核一致
+/// 才算数，再上传服务器（库里没有时）或复用库里同一份 sha 的原版去改。
+struct XQVerifiedOriginal: Codable {
+    var name: String
+    var path: String
+    var size: Int64
+    var mtime: Double
+    var sha256: String
+    var gamever: String
+    var savedAt: Double
+}
+
+enum XQVerifiedOriginalStore {
+    static let key = "xq.verifiedOriginal.v1"
+    static func load() -> XQVerifiedOriginal? {
+        guard let d = UserDefaults.standard.data(forKey: key),
+              let v = try? JSONDecoder().decode(XQVerifiedOriginal.self, from: d) else { return nil }
+        return v
+    }
+    static func save(_ v: XQVerifiedOriginal) {
+        if let d = try? JSONEncoder().encode(v) { UserDefaults.standard.set(d, forKey: key) }
+    }
+    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
 final class XQInjectService: ObservableObject {
     static let defaultServer = "https://xn--h6qv61a.icu"
     static let fallbackServer = "https://xn--h6qv61a.icu"
@@ -200,6 +228,7 @@ final class XQInjectService: ObservableObject {
     @Published var stage = 0            // 注入阶段：1 校验原版 2 匹配版本 3 生成修改 4 备份原版 5 写入完成
     @Published var progress = 0.0       // 0...1 注入总进度（注入进度页用）
     @Published var injectErr = ""       // 非空 = 本次注入失败原因（注入进度页用）
+    @Published var verifiedOriginal: XQVerifiedOriginal? = XQVerifiedOriginalStore.load()
     private var injectRunToken = 0      // 每次注入/取消递增，旧任务的收尾不再改状态
     private var injectCancelFlag = false
     private var activeDownloadTask: URLSessionDownloadTask?
@@ -612,8 +641,46 @@ final class XQInjectService: ObservableObject {
 
         do {
             guard SandboxAccess.probe() else { throw XQInjectError.noAccess }
+
+            // 0. 本机原版档案复核（没扫描保存过 / 原版文件变了 → 不发改包任务，提示先扫描原版）
+            guard let vf = XQInjectService.loadVerifiedOriginal() else {
+                throw XQInjectError.message("本机还没有已校验的原版。请先点「扫描 Paks」扫描原版，确认干净后再注入")
+            }
+            let vfURL = URL(fileURLWithPath: vf.path)
+            guard FileManager.default.fileExists(atPath: vf.path),
+                  let vfAttrs = try? FileManager.default.attributesOfItem(atPath: vf.path),
+                  let vfSize = (vfAttrs[.size] as? NSNumber)?.int64Value, vfSize == vf.size else {
+                throw XQInjectError.message("本机原版档案已失效（原版文件不在或大小变了，游戏可能更新过）。请重新扫描原版后再注入")
+            }
+            let vfSha = await XQInjectService.sha256HexAsync(of: vfURL)
+            guard vfSha == vf.sha256 else {
+                throw XQInjectError.message("本机原版内容和上次校验时不一样（可能已被改过），已停止注入。请重新扫描原版")
+            }
+            await MainActor.run { verifiedOriginal = vf }
+            appendLog("本次使用本机原版：\(vf.name)（v\(vf.gamever)，sha \(vf.sha256.prefix(12))…）")
+
             let base = try await resolveBase()
             _ = try await ensureAccess(base: base)
+
+            // 服务器库里按 sha 精确找同一份原版；没有就当场把手机里这份已校验原版传上去再改
+            if clientConfig == nil { await loadConfig() }
+            func libIDForSha(_ sha: String) -> String {
+                (clientConfig?.library ?? []).first {
+                    ($0.sha256 ?? "").lowercased() == sha.lowercased()
+                }?.id ?? ""
+            }
+            if libIDForSha(vfSha).isEmpty {
+                await MainActor.run { statusText = "正在上传本机原版到服务器…"; progress = max(progress, 0.14) }
+                await syncLocalOriginal(specific: vfURL, fromInject: true)
+                await loadConfig()
+                guard !libIDForSha(vfSha).isEmpty else {
+                    throw XQInjectError.message("本机原版上传失败（\(originStatus)）。请检查网络或重新扫描原版后再试")
+                }
+                appendLog("本机原版已上传服务器并入库（sha \(vfSha.prefix(12))…）")
+            } else {
+                appendLog("服务器库已有同一份原版，直接改")
+            }
+
             await MainActor.run { if stage < 2 { stage = 2; progress = 0.24 } }
             let cname = color?.name ?? "默认"
             let deviceVer = XQInjectService.deviceGameVer()
@@ -1299,16 +1366,20 @@ final class XQInjectService: ObservableObject {
                 localPakScanStatus = "正在解包检测…（\(i + 1)/\(total)）"
             }
         }
-        // 含枪械蓝图的排最前：AUG 优先，其次枪械数多、版本新、体积大的，扫完自动定位
+        // 排序：严格原版（game_patch_版本号.pak + 真解包出主线蓝图/核心资源）排最前，
+        // 先按版本新→旧，再同版本里 AUG 优先、枪械多、体积大；旧版本 / 皮肤包 / 分块不会顶替最新原版
         let sorted = results.sorted { a, b in
-            if a.hasAUG != b.hasAUG { return a.hasAUG }
-            if a.guns.count != b.guns.count { return a.guns.count > b.guns.count }
+            let sa = XQInjectService.isStrictOriginal(a), sb = XQInjectService.isStrictOriginal(b)
+            if sa != sb { return sa }
             let va = XQInjectService.pakVersionKey(a.name), vb = XQInjectService.pakVersionKey(b.name)
             for i in 0..<4 where va[i] != vb[i] { return va[i] > vb[i] }
+            if a.hasAUG != b.hasAUG { return a.hasAUG }
+            if a.guns.count != b.guns.count { return a.guns.count > b.guns.count }
             return a.sizeMB > b.sizeMB
         }
         let gunList = sorted.filter { $0.hasAUG || !$0.guns.isEmpty }
-        let located = gunList.first
+        let strictList = sorted.filter { XQInjectService.isStrictOriginal($0) }
+        let located = strictList.first ?? gunList.first
         let augCount = sorted.filter { $0.hasAUG }.count
         await MainActor.run {
             localPaks = sorted
@@ -1318,16 +1389,68 @@ final class XQInjectService: ObservableObject {
             localPakScanBusy = false
             if let hit = located {
                 let tag = hit.hasAUG ? "AUG + \(hit.guns.count) 把枪" : "\(hit.guns.count) 把枪（\(hit.guns.prefix(3).joined(separator: "/"))）"
-                localPakScanStatus = "已自动定位：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)），正在自动上传… 共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
+                localPakScanStatus = "已自动定位最新原版：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)）\(strictList.isEmpty ? "（未通过严格校验，请展开核对）" : "，已存到本机原版档案")，正在自动上传… 共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
             } else {
                 localPakScanStatus = "已扫 \(sorted.count) 个文件、解包 \(totalBlocks) 个 zlib 分块，未检出主武器蓝图\(totalSkins > 0 ? "（其中 \(totalSkins) 条是皮肤资源，不算）" : "")；可展开全部手动上传让服务端解包扫"
             }
         }
         appendLog("Paks 扫描完成：\(sorted.count) 个文件，解包 \(totalBlocks) 块，主武器蓝图命中 \(gunList.count) 个，含 AUG \(augCount) 个，皮肤条目 \(totalSkins) 条\(located.map { "；自动定位 \($0.name)" } ?? "")")
+
+        // 严格校验通过的最新原版 → 立刻存进本机原版档案（之后注入直接用这份，不用再扫）
+        if let hit = located, XQInjectService.isStrictOriginal(hit) {
+            let sha = await XQInjectService.sha256HexAsync(of: hit.url)
+            if let rec = await rememberVerifiedOriginal(url: hit.url, sha: sha) {
+                appendLog("已存本机原版档案：\(rec.name)（\(rec.gamever)，sha \(sha.prefix(12))…）")
+                await MainActor.run {
+                    localPakScanStatus = "已存本机原版：\(rec.name)（v\(rec.gamever)，已校验 \(sha.prefix(8))…），正在上传服务器…"
+                }
+            }
+        }
         if let hit = located {
             await MainActor.run { localPakAutoUpload = true }
             await syncLocalOriginal(specific: hit.url)
         }
+    }
+
+    /// 严格判定「能当原版」的包：必须是游戏本体 patch 包（game_patch_X.Y.Z.W.pak），
+    /// 真解包出主武器蓝图，且含核心资源；皮肤包 / enc 分块 / 非 game 文件 / 版本号解析不出的一律不算。
+    static func isStrictOriginal(_ p: XQLocalPak) -> Bool {
+        guard p.kind == "pak" else { return false }
+        let n = p.name.lowercased()
+        guard n.hasPrefix("game_patch_"), n.hasSuffix(".pak") else { return false }
+        guard pakVersionKey(p.name) != [0, 0, 0, 0] else { return false }
+        return !p.guns.isEmpty && !p.coreFlags.isEmpty
+    }
+
+    static func loadVerifiedOriginal() -> XQVerifiedOriginal? { XQVerifiedOriginalStore.load() }
+
+    /// 本机原版档案快速检查：文件还在 + 大小没变（整包 sha 复核在 inject 里做）
+    func verifiedOriginalReady() -> Bool {
+        guard let v = verifiedOriginal ?? XQVerifiedOriginalStore.load() else { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: v.path),
+              let attrs = try? fm.attributesOfItem(atPath: v.path),
+              let sz = (attrs[.size] as? NSNumber)?.int64Value, sz == v.size else { return false }
+        return true
+    }
+
+    /// 把已验证过的本机原版记进本机档案（扫描定位 / 服务器收包成功后调用）
+    @discardableResult
+    func rememberVerifiedOriginal(url: URL, sha: String) async -> XQVerifiedOriginal? {
+        guard !sha.isEmpty else { return nil }
+        let name = url.lastPathComponent
+        let lower = name.lowercased()
+        guard lower.hasPrefix("game_patch_"), lower.hasSuffix(".pak") else { return nil }
+        guard XQInjectService.pakVersionKey(name) != [0, 0, 0, 0] else { return nil }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size > 200_000 else { return nil }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let ver = XQInjectService.pakVersionKey(name).map { String($0) }.joined(separator: ".")
+        let rec = XQVerifiedOriginal(name: name, path: url.path, size: size, mtime: mtime,
+                                     sha256: sha, gamever: ver, savedAt: Date().timeIntervalSince1970)
+        XQVerifiedOriginalStore.save(rec)
+        await MainActor.run { verifiedOriginal = rec }
+        return rec
     }
 
     /// 扫描本机最新 game*.pak，取出游戏四段版本号（如 1.39.13.16410）；
@@ -1443,8 +1566,8 @@ final class XQInjectService: ObservableObject {
     }
 
     /// 读取本机 game 原版 pak，校验后上传到扫描节点，合格的原版会入库并同步主服务器
-    func syncLocalOriginal(specific: URL? = nil) async {
-        guard !originBusy, !busy else { return }
+    func syncLocalOriginal(specific: URL? = nil, fromInject: Bool = false) async {
+        guard !originBusy, (fromInject || !busy) else { return }
         originSyncRetryable = false
         await MainActor.run {
             originBusy = true
@@ -1499,6 +1622,7 @@ final class XQInjectService: ObservableObject {
                 if !sha.isEmpty, libShas.contains(sha) {
                     await MainActor.run { originStatus = "服务器已有此原版：\(name)" }
                     appendLog("本机原版已在服务器库：\(name)，无需上传")
+                    await rememberVerifiedOriginal(url: url, sha: sha)
                     return
                 }
                 if tried >= 4 { break }
@@ -1554,6 +1678,8 @@ final class XQInjectService: ObservableObject {
                     lastErr = (obj["error"] as? String) ?? "HTTP \(code)"
                 }
                 if ok {
+                    // 服务器确认是干净原版 → 存进本机原版档案，之后注入直接按这份找原版
+                    await rememberVerifiedOriginal(url: url, sha: sha)
                     await loadConfig()
                     return
                 }

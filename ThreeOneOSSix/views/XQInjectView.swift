@@ -29,6 +29,7 @@ struct XQInjectView: View {
     @State private var showLocalPakSheet = false
     @State private var configPickMsg = ""
     @State private var showInjectProgress = false
+    @State private var showScanHint = false
     @State private var injectTask: Task<Void, Never>?
     @State private var injectSeq = 0
 
@@ -251,6 +252,12 @@ struct XQInjectView: View {
                 handleConfigPick(result)
             }
             .sheet(isPresented: $showLocalPakSheet) { localPakScannerSheet }
+            .alert("请先扫描原版", isPresented: $showScanHint) {
+                Button("去扫描原版") { showLocalPakSheet = true }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("还没保存过本机最新原版（或原版已更新 / 被改动过）。先扫描一次：确认干净的最新原版会存到本机，之后注入就直接用它上传服务器修改了。")
+            }
             .fullScreenCover(isPresented: $showInjectProgress) {
                 XQInjectProgressView(service: service, onClose: {
                     // 只收起进度页：注入任务继续在后台跑
@@ -420,6 +427,19 @@ struct XQInjectView: View {
 
     // MARK: - Origin sync
 
+    private var originLine: String {
+        if service.originBusy || service.localPakScanBusy { return service.originStatus }
+        let st = service.originStatus
+        let idleText = st.isEmpty || st == "点右侧可把本机原版保存到服务器" || st.hasPrefix("服务器已有")
+        if let v = service.verifiedOriginal, idleText {
+            if FileManager.default.fileExists(atPath: v.path) {
+                return "已存本机原版：\(v.name)（v\(v.gamever) · 已校验 · 注入直接用）"
+            }
+            return "原版已更新（\(v.name) 不在了），请重新扫描最新原版"
+        }
+        return st
+    }
+
     private var originCard: some View {
         HStack(spacing: 10) {
             ZStack {
@@ -433,7 +453,7 @@ struct XQInjectView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("本机原版")
                     .font(.system(size: 13, weight: .bold))
-                Text(service.originStatus)
+                Text(originLine)
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .lineLimit(2)
@@ -1327,6 +1347,11 @@ struct XQInjectView: View {
             // 正在注入：点一下重新打开进度页（进度页关了也能回来）
             if service.busy {
                 showInjectProgress = true
+                return
+            }
+            // 没有已校验的本机原版（没扫过 / 游戏更新后原版变了）→ 先提示扫描原版
+            if !service.verifiedOriginalReady() {
+                showScanHint = true
                 return
             }
             let beauty = ps.contains { $0.page == "beauty" }
