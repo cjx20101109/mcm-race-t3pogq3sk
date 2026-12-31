@@ -201,15 +201,35 @@ struct XQVerifiedOriginal: Codable {
 
 enum XQVerifiedOriginalStore {
     static let key = "xq.verifiedOriginal.v1"
+    /// App 自带文件：Application Support/xq_original/verified_original.json（和 UserDefaults 双写，文件优先）
+    static var fileURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let sub = dir.appendingPathComponent("xq_original", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        return sub.appendingPathComponent("verified_original.json")
+    }
     static func load() -> XQVerifiedOriginal? {
+        if let u = fileURL, let d = try? Data(contentsOf: u),
+           let v = try? JSONDecoder().decode(XQVerifiedOriginal.self, from: d) { return v }
         guard let d = UserDefaults.standard.data(forKey: key),
               let v = try? JSONDecoder().decode(XQVerifiedOriginal.self, from: d) else { return nil }
         return v
     }
     static func save(_ v: XQVerifiedOriginal) {
-        if let d = try? JSONEncoder().encode(v) { UserDefaults.standard.set(d, forKey: key) }
+        if let d = try? JSONEncoder().encode(v) {
+            UserDefaults.standard.set(d, forKey: key)
+            if let u = fileURL { try? d.write(to: u, options: .atomic) }
+        }
     }
-    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+        if let u = fileURL { try? FileManager.default.removeItem(at: u) }
+    }
+}
+
+/// 本机原版档案当前健康状态：none 未扫描 / ok 已校验 / updated 原版更新换了或文件没了 / tampered 原版被改过（和谐）
+enum XQOriginalHealth: String {
+    case none, ok, updated, tampered
 }
 
 final class XQInjectService: ObservableObject {
@@ -229,6 +249,9 @@ final class XQInjectService: ObservableObject {
     @Published var progress = 0.0       // 0...1 注入总进度（注入进度页用）
     @Published var injectErr = ""       // 非空 = 本次注入失败原因（注入进度页用）
     @Published var verifiedOriginal: XQVerifiedOriginal? = XQVerifiedOriginalStore.load()
+    @Published var originalHealth: XQOriginalHealth = {
+        XQVerifiedOriginalStore.load() == nil ? .none : .ok
+    }()
     private var injectRunToken = 0      // 每次注入/取消递增，旧任务的收尾不再改状态
     private var injectCancelFlag = false
     private var activeDownloadTask: URLSessionDownloadTask?
@@ -644,17 +667,19 @@ final class XQInjectService: ObservableObject {
 
             // 0. 本机原版档案复核（没扫描保存过 / 原版文件变了 → 不发改包任务，提示先扫描原版）
             guard let vf = XQInjectService.loadVerifiedOriginal() else {
-                throw XQInjectError.message("本机还没有已校验的原版。请先点「扫描 Paks」扫描原版，确认干净后再注入")
+                throw XQInjectError.message("本机还没有已校验的原版。请先点「扫描原版」扫描一次，确认干净后再注入")
             }
             let vfURL = URL(fileURLWithPath: vf.path)
             guard FileManager.default.fileExists(atPath: vf.path),
                   let vfAttrs = try? FileManager.default.attributesOfItem(atPath: vf.path),
                   let vfSize = (vfAttrs[.size] as? NSNumber)?.int64Value, vfSize == vf.size else {
-                throw XQInjectError.message("本机原版档案已失效（原版文件不在或大小变了，游戏可能更新过）。请重新扫描原版后再注入")
+                await dropVerifiedOriginal(.updated)
+                throw XQInjectError.message("本机原版已更新（原版文件不在或大小变了）。请重新扫描最新原版后再注入")
             }
             let vfSha = await XQInjectService.sha256HexAsync(of: vfURL)
             guard vfSha == vf.sha256 else {
-                throw XQInjectError.message("本机原版内容和上次校验时不一样（可能已被改过），已停止注入。请重新扫描原版")
+                await markVerifiedOriginalTampered()
+                throw XQInjectError.message("本机原版已被改过（和谐）或内容和上次校验时不一样，已停止注入。请重新扫描原版后再注入")
             }
             await MainActor.run { verifiedOriginal = vf }
             appendLog("本次使用本机原版：\(vf.name)（v\(vf.gamever)，sha \(vf.sha256.prefix(12))…）")
@@ -1322,11 +1347,15 @@ final class XQInjectService: ObservableObject {
     /// 扫描手机里所有 pak 家族文件（Paks 全目录含 enc 分块 + Documents / 应用包里的 pak），
     /// 逐个真解包（zlib 分块解压）检出枪械蓝图；扫完自动定位含 AUG 的包并上传
     func scanAllLocalPaks() async {
-        guard !localPakScanBusy, !originBusy, !busy else { return }
+        var canStart = false
         await MainActor.run {
-            localPakScanBusy = true
-            localPakScanStatus = "正在读取本机 pak 列表…"
+            if !localPakScanBusy && !originBusy && !busy {
+                localPakScanBusy = true
+                localPakScanStatus = "正在读取本机 pak 列表…"
+                canStart = true
+            }
         }
+        guard canStart else { return }
         defer { Task { @MainActor in self.localPakScanBusy = false } }
         guard SandboxAccess.probeCached() else {
             await MainActor.run { localPakScanStatus = "文件权限未就绪，请先授权" }
@@ -1378,8 +1407,28 @@ final class XQInjectService: ObservableObject {
             return a.sizeMB > b.sizeMB
         }
         let gunList = sorted.filter { $0.hasAUG || !$0.guns.isEmpty }
-        let strictList = sorted.filter { XQInjectService.isStrictOriginal($0) }
-        let located = strictList.first ?? gunList.first
+        // 只认「最新版本」的 game_patch_X.Y.Z.W.pak：最新版不干净（被改过 / 和谐）时绝不拿旧版本顶替当原版
+        let patchList = sorted.filter {
+            $0.kind == "pak" && $0.name.lowercased().hasPrefix("game_patch_")
+                && XQInjectService.pakVersionKey($0.name) != [0, 0, 0, 0]
+        }
+        let newestPatchVer = patchList.map { XQInjectService.pakVersionKey($0.name) }.max { a, b in
+            for i in 0..<4 where a[i] != b[i] { return a[i] < b[i] }
+            return false
+        } ?? [0, 0, 0, 0]
+        let newestPatches = patchList.filter { XQInjectService.pakVersionKey($0.name) == newestPatchVer }
+        let newestStrict = newestPatches.filter { XQInjectService.isStrictOriginal($0) }
+        let newestTampered = newestPatches.first
+        let located: XQLocalPak?
+        var tamperedNote = ""
+        if let s = newestStrict.first {
+            located = s
+        } else if let t = newestTampered {
+            located = t
+            tamperedNote = "⚠️ 最新版 \(t.name) 未通过原版校验（疑似已被改过 / 和谐），不能当原版。已清空本机原版档案，请恢复干净原版后重新扫描"
+        } else {
+            located = gunList.first
+        }
         let augCount = sorted.filter { $0.hasAUG }.count
         await MainActor.run {
             localPaks = sorted
@@ -1388,14 +1437,24 @@ final class XQInjectService: ObservableObject {
             localPakAutoUpload = false
             localPakScanBusy = false
             if let hit = located {
-                let tag = hit.hasAUG ? "AUG + \(hit.guns.count) 把枪" : "\(hit.guns.count) 把枪（\(hit.guns.prefix(3).joined(separator: "/"))）"
-                localPakScanStatus = "已自动定位最新原版：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)）\(strictList.isEmpty ? "（未通过严格校验，请展开核对）" : "，已存到本机原版档案")，正在自动上传… 共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
+                if !tamperedNote.isEmpty {
+                    localPakScanStatus = tamperedNote
+                } else {
+                    let tag = hit.hasAUG ? "AUG + \(hit.guns.count) 把枪" : "\(hit.guns.count) 把枪（\(hit.guns.prefix(3).joined(separator: "/"))）"
+                    localPakScanStatus = "已自动定位最新原版：\(hit.name)（\(String(format: "%.1f", hit.sizeMB)) MB，\(tag)）\(newestStrict.isEmpty ? "（未通过严格校验，请展开核对）" : "，正在存本机原版档案并上传…")，共 \(sorted.count) 个文件，\(gunList.count) 个含枪械蓝图"
+                }
             } else {
                 localPakScanStatus = "已扫 \(sorted.count) 个文件、解包 \(totalBlocks) 个 zlib 分块，未检出主武器蓝图\(totalSkins > 0 ? "（其中 \(totalSkins) 条是皮肤资源，不算）" : "")；可展开全部手动上传让服务端解包扫"
             }
         }
         appendLog("Paks 扫描完成：\(sorted.count) 个文件，解包 \(totalBlocks) 块，主武器蓝图命中 \(gunList.count) 个，含 AUG \(augCount) 个，皮肤条目 \(totalSkins) 条\(located.map { "；自动定位 \($0.name)" } ?? "")")
 
+        // 最新版是改过的 / 和谐的包：清空本机原版档案，提示重新扫描干净原版，不上传
+        if !tamperedNote.isEmpty {
+            appendLog(tamperedNote)
+            await dropVerifiedOriginal(.tampered)
+            return
+        }
         // 严格校验通过的最新原版 → 立刻存进本机原版档案（之后注入直接用这份，不用再扫）
         if let hit = located, XQInjectService.isStrictOriginal(hit) {
             let sha = await XQInjectService.sha256HexAsync(of: hit.url)
@@ -1426,12 +1485,50 @@ final class XQInjectService: ObservableObject {
 
     /// 本机原版档案快速检查：文件还在 + 大小没变（整包 sha 复核在 inject 里做）
     func verifiedOriginalReady() -> Bool {
+        if originalHealth == .tampered || originalHealth == .updated { return false }
         guard let v = verifiedOriginal ?? XQVerifiedOriginalStore.load() else { return false }
         let fm = FileManager.default
         guard fm.fileExists(atPath: v.path),
               let attrs = try? fm.attributesOfItem(atPath: v.path),
               let sz = (attrs[.size] as? NSNumber)?.int64Value, sz == v.size else { return false }
         return true
+    }
+
+    /// 原版档案作废：游戏更新换了原版 / 扫描到被改过的包 / 被服务端判为改过 → 清掉档案，提示重新扫描
+    @MainActor func dropVerifiedOriginal(_ health: XQOriginalHealth = .updated) {
+        XQVerifiedOriginalStore.clear()
+        verifiedOriginal = nil
+        originalHealth = health
+    }
+
+    /// 原版内容 sha 变了（被改过 / 和谐）→ 档案标红，要求重新扫描
+    @MainActor func markVerifiedOriginalTampered() {
+        originalHealth = .tampered
+    }
+
+    /// 复核本机原版档案：文件没了/大小变 → updated；整包 sha 变了 → tampered（被改过/和谐）
+    func refreshVerifiedOriginalHealth() async {
+        guard let v = XQVerifiedOriginalStore.load() else {
+            await MainActor.run { verifiedOriginal = nil; originalHealth = .none }
+            return
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: v.path),
+              let attrs = try? fm.attributesOfItem(atPath: v.path),
+              let sz = (attrs[.size] as? NSNumber)?.int64Value, sz == v.size else {
+            await MainActor.run { verifiedOriginal = nil; originalHealth = .updated }
+            return
+        }
+        let sha = await XQInjectService.sha256HexAsync(of: URL(fileURLWithPath: v.path))
+        await MainActor.run {
+            verifiedOriginal = v
+            if sha.isEmpty || sha == v.sha256 {
+                originalHealth = .ok
+            } else {
+                originalHealth = .tampered
+                originStatus = "本机原版已被改过（和谐），请重新扫描原版"
+            }
+        }
     }
 
     /// 把已验证过的本机原版记进本机档案（扫描定位 / 服务器收包成功后调用）
@@ -1449,7 +1546,7 @@ final class XQInjectService: ObservableObject {
         let rec = XQVerifiedOriginal(name: name, path: url.path, size: size, mtime: mtime,
                                      sha256: sha, gamever: ver, savedAt: Date().timeIntervalSince1970)
         XQVerifiedOriginalStore.save(rec)
-        await MainActor.run { verifiedOriginal = rec }
+        await MainActor.run { verifiedOriginal = rec; originalHealth = .ok }
         return rec
     }
 
@@ -1666,8 +1763,12 @@ final class XQInjectService: ObservableObject {
                         break
                     }
                     if (obj["remod"] as? Bool) == true {
-                        appendLog("\(name) 是改过的包，跳过")
+                        appendLog("\(name) 是改过的包（疑似和谐/注入残留），跳过")
                         lastErr = "remod"
+                        if XQVerifiedOriginalStore.load()?.name == name || specific != nil {
+                            await dropVerifiedOriginal(.tampered)
+                            await MainActor.run { originStatus = "本机 \(name) 已被改过（和谐），不能当原版。已清空本机原版档案，请恢复干净原版后重新扫描" }
+                        }
                         break
                     }
                     if code == 200 || code == 400 || code == 413 {
@@ -1688,7 +1789,11 @@ final class XQInjectService: ObservableObject {
                 }
             }
             let topName = cands.first?.lastPathComponent ?? "pak"
-            await MainActor.run { originStatus = "本机 \(topName) 未同步成功（改过、无效或网络问题），点重试" }
+            if lastErr == "remod" {
+                await MainActor.run { originStatus = "本机 \(topName) 是被改过的包（和谐），不能当原版。请恢复干净原版后重新扫描" }
+            } else {
+                await MainActor.run { originStatus = "本机 \(topName) 未同步成功（改过、无效或网络问题），点重试" }
+            }
         } catch let e as XQInjectError {
             await MainActor.run { originStatus = e.localizedDescription }
             appendLog("同步原版失败：\(e.localizedDescription)")

@@ -227,6 +227,7 @@ struct XQInjectView: View {
                 await service.loadConfig()
                 if selectedPresetID == nil { selectedPresetID = presets.first?.id }
                 await refreshAccess()
+                await service.refreshVerifiedOriginalHealth()
                 Task {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await service.autoSyncOriginalIfNeeded()
@@ -241,6 +242,8 @@ struct XQInjectView: View {
                 if phase == .active {
                     Task {
                         await service.loadConfig()
+                        // 回前台复核本机原版档案（游戏更新 / 原版被改过 → 立刻提示重新扫描）
+                        await service.refreshVerifiedOriginalHealth()
                         // 之前是因为没网没同步成功的原版，回前台自动补一次
                         await service.autoSyncOriginalIfNeeded()
                     }
@@ -251,12 +254,14 @@ struct XQInjectView: View {
                           allowsMultipleSelection: false) { result in
                 handleConfigPick(result)
             }
-            .sheet(isPresented: $showLocalPakSheet) { localPakScannerSheet }
+            .sheet(isPresented: $showLocalPakSheet, onDismiss: {
+                Task { await service.refreshVerifiedOriginalHealth() }
+            }) { localPakScannerSheet }
             .alert("请先扫描原版", isPresented: $showScanHint) {
                 Button("去扫描原版") { showLocalPakSheet = true }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("还没保存过本机最新原版（或原版已更新 / 被改动过）。先扫描一次：确认干净的最新原版会存到本机，之后注入就直接用它上传服务器修改了。")
+                Text("还没保存过本机最新原版，或原版已更新 / 被改过（和谐）。先点「扫描原版」扫一次：确认干净的最新原版会存到本机，之后注入就直接用它上传服务器修改。")
             }
             .fullScreenCover(isPresented: $showInjectProgress) {
                 XQInjectProgressView(service: service, onClose: {
@@ -427,43 +432,73 @@ struct XQInjectView: View {
 
     // MARK: - Origin sync
 
+    private var originBadge: (text: String, color: Color) {
+        switch service.originalHealth {
+        case .ok: return ("已校验", Color(red: 0.05, green: 0.60, blue: 0.32))
+        case .tampered: return ("被改过", Color.red)
+        case .updated: return ("需重扫", Color.orange)
+        case .none: return ("未扫描", Color.secondary)
+        }
+    }
+
     private var originLine: String {
         if service.originBusy || service.localPakScanBusy { return service.originStatus }
         let st = service.originStatus
         let idleText = st.isEmpty || st == "点右侧可把本机原版保存到服务器" || st.hasPrefix("服务器已有")
-        if let v = service.verifiedOriginal, idleText {
-            if FileManager.default.fileExists(atPath: v.path) {
-                return "已存本机原版：\(v.name)（v\(v.gamever) · 已校验 · 注入直接用）"
+        if !idleText { return st }
+        switch service.originalHealth {
+        case .tampered:
+            return "原版已被改过（和谐）· 请重新扫描原版"
+        case .updated:
+            return "原版已更新或文件不在了 · 请重新扫描最新原版"
+        case .ok:
+            if let v = service.verifiedOriginal {
+                if FileManager.default.fileExists(atPath: v.path) {
+                    return "已存本机原版：\(v.name)（v\(v.gamever) · \(String(v.sha256.prefix(8)))…）· 注入直接用"
+                }
+                return "原版已更新（\(v.name) 不在了），请重新扫描最新原版"
             }
-            return "原版已更新（\(v.name) 不在了），请重新扫描最新原版"
+            return "已校验 · 注入直接用"
+        case .none:
+            return "还没扫描过原版 · 点「扫描原版」把最新干净原版存到本机"
         }
-        return st
     }
 
     private var originCard: some View {
         HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(Color(red: 0.20, green: 0.52, blue: 1.0).opacity(0.14))
+                    .fill((service.originalHealth == .tampered ? Color.red : Color(red: 0.20, green: 0.52, blue: 1.0)).opacity(0.14))
                     .frame(width: 36, height: 36)
-                Image(systemName: "arrow.up.to.line.circle.fill")
+                Image(systemName: service.originalHealth == .tampered ? "exclamationmark.triangle.fill"
+                      : (service.originalHealth == .ok ? "checkmark.seal.fill" : "arrow.up.to.line.circle.fill"))
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(Color(red: 0.20, green: 0.52, blue: 1.0))
+                    .foregroundColor(service.originalHealth == .tampered ? .red : Color(red: 0.20, green: 0.52, blue: 1.0))
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("本机原版")
-                    .font(.system(size: 13, weight: .bold))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("本机原版")
+                        .font(.system(size: 13, weight: .bold))
+                    Text(originBadge.text)
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(originBadge.color.opacity(0.14))
+                        .foregroundColor(originBadge.color)
+                        .cornerRadius(5)
+                }
                 Text(originLine)
                     .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
+                    .foregroundColor(service.originalHealth == .tampered ? .red : .secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
             VStack(spacing: 6) {
                 Button {
                     showLocalPakSheet = true
                 } label: {
-                    Text("扫描 Paks")
+                    Text("扫描原版")
                         .font(.caption2.bold())
                         .frame(width: 76)
                         .padding(.vertical, 5)
@@ -478,7 +513,7 @@ struct XQInjectView: View {
                         if service.originBusy {
                             ProgressView().scaleEffect(0.8)
                         } else {
-                            Text("同步最新")
+                            Text("上传原版")
                                 .font(.caption2.bold())
                                 .frame(width: 76)
                                 .padding(.vertical, 5)
@@ -649,7 +684,7 @@ struct XQInjectView: View {
                         }
                     }
                 }
-                .navigationTitle("扫描 Paks 目录")
+                .navigationTitle("扫描原版")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
@@ -657,7 +692,8 @@ struct XQInjectView: View {
                     }
                 }
                 .onAppear {
-                    if service.localPaks.isEmpty && !service.localPakScanBusy {
+                    // 每次打开「扫描原版」都重新扫一遍（原版更新 / 被改过和谐后，点一下就能重新定位并写入自带文件）
+                    if !service.localPakScanBusy && !service.busy {
                         Task { await service.scanAllLocalPaks() }
                     }
                 }
@@ -1349,8 +1385,8 @@ struct XQInjectView: View {
                 showInjectProgress = true
                 return
             }
-            // 没有已校验的本机原版（没扫过 / 游戏更新后原版变了）→ 先提示扫描原版
-            if !service.verifiedOriginalReady() {
+            // 没有已校验的本机原版（没扫过 / 原版更新了 / 原版被改过和谐）→ 先提示扫描原版
+            if service.originalHealth == .tampered || service.originalHealth == .updated || !service.verifiedOriginalReady() {
                 showScanHint = true
                 return
             }
