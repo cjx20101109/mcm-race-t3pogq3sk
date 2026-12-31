@@ -228,6 +228,8 @@ struct XQInjectView: View {
                 if selectedPresetID == nil { selectedPresetID = presets.first?.id }
                 await refreshAccess()
                 await service.refreshVerifiedOriginalHealth()
+                // 进页面自动扫描本机原版并存档（还没扫过 / 原版更新 / 被改过时）
+                Task { await service.autoScanOriginalIfNeeded() }
                 Task {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await service.autoSyncOriginalIfNeeded()
@@ -244,6 +246,8 @@ struct XQInjectView: View {
                         await service.loadConfig()
                         // 回前台复核本机原版档案（游戏更新 / 原版被改过 → 立刻提示重新扫描）
                         await service.refreshVerifiedOriginalHealth()
+                        // 回前台如果还没有可用原版档案，自动扫一次并存档
+                        await service.autoScanOriginalIfNeeded()
                         // 之前是因为没网没同步成功的原版，回前台自动补一次
                         await service.autoSyncOriginalIfNeeded()
                     }
@@ -433,6 +437,7 @@ struct XQInjectView: View {
     // MARK: - Origin sync
 
     private var originBadge: (text: String, color: Color) {
+        if service.localPakScanBusy { return ("扫描中…", Color(red: 0.20, green: 0.52, blue: 1.0)) }
         switch service.originalHealth {
         case .ok: return ("已校验", Color(red: 0.05, green: 0.60, blue: 0.32))
         case .tampered: return ("被改过", Color.red)
@@ -442,7 +447,8 @@ struct XQInjectView: View {
     }
 
     private var originLine: String {
-        if service.originBusy || service.localPakScanBusy { return service.originStatus }
+        if service.localPakScanBusy && !service.localPakScanStatus.isEmpty { return service.localPakScanStatus }
+        if service.originBusy { return service.originStatus }
         let st = service.originStatus
         let idleText = st.isEmpty || st == "点右侧可把本机原版保存到服务器" || st.hasPrefix("服务器已有")
         if !idleText { return st }

@@ -1808,6 +1808,24 @@ final class XQInjectService: ObservableObject {
         }
     }
 
+    /// 进入注入页自动扫描：本机还没有可用原版档案（没扫过 / 原版已更新 / 被改过）时
+    /// 自动跑一遍完整扫描，扫到干净最新原版直接存进本机档案并上传，不用手动点「扫描原版」
+    func autoScanOriginalIfNeeded() async {
+        guard !busy, !originBusy, !localPakScanBusy else { return }
+        if verifiedOriginalReady() { return }
+        let now = Date().timeIntervalSince1970
+        let last = UserDefaults.standard.double(forKey: "xq.autoScanAt")
+        // 60 秒内刚自动扫过一次（例如没找到 pak / 未授权）不重复空转；原版被改过就每次进都重扫
+        if last > 0, now - last < 60, originalHealth == .none { return }
+        UserDefaults.standard.set(now, forKey: "xq.autoScanAt")
+        await MainActor.run { originStatus = "正在自动扫描本机原版…" }
+        appendLog("进入注入页：自动扫描本机原版并存档")
+        await scanAllLocalPaks()
+        await MainActor.run {
+            if originStatus.hasPrefix("正在自动扫描") { originStatus = "" }
+        }
+    }
+
     /// 自动扫描新版本原版：设备上的游戏一更新出新版本 pak，立即自动上传到服务器存档（不再等第二天）。
     /// 同一版本同一天只自动试一次；「网络没连上」不记账，下次回前台 / 重开 App 自动再试。
     func autoSyncOriginalIfNeeded() async {
